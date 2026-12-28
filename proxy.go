@@ -20,7 +20,101 @@ import (
 const (
 	upstreamDialTimeout = 10 * time.Second
 	upstreamCooldown    = 30 * time.Second
+	maxTier1Attempts    = 2
 )
+
+var (
+	cgnatNet     = mustParseCIDR("100.64.0.0/10")
+	benchmarkNet = mustParseCIDR("198.18.0.0/15")
+)
+
+func mustParseCIDR(s string) *net.IPNet {
+	_, n, err := net.ParseCIDR(s)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
+func isBlockedDirectHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return true
+	}
+	if h == "localhost" || h == "metadata" || h == "metadata.google.internal" || h == "instance-data" {
+		return true
+	}
+	for _, suf := range []string{".localhost", ".local", ".internal", ".localdomain", ".orb.local"} {
+		if strings.HasSuffix(h, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockedDirectIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if cgnatNet.Contains(ip) || benchmarkNet.Contains(ip) {
+		return true
+	}
+	return false
+}
+
+// dialDirectSafe resolves destHost, rejects private/loopback/link-local/metadata IPs,
+// and connects directly to a validated resolved IP to prevent SSRF and DNS rebinding.
+func dialDirectSafe(ctx context.Context, destHost string, destPort int) (net.Conn, error) {
+	if destHost == "" || destPort <= 0 || destPort > 65535 {
+		return nil, errors.New("invalid destination host or port")
+	}
+	if isBlockedDirectHost(destHost) {
+		return nil, fmt.Errorf("direct dial blocked for internal host %q", destHost)
+	}
+
+	dialer := &net.Dialer{Timeout: upstreamDialTimeout}
+	if ip := net.ParseIP(destHost); ip != nil {
+		if isBlockedDirectIP(ip) {
+			return nil, fmt.Errorf("direct dial blocked for non-public IP %s", ip.String())
+		}
+		return dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(destPort)))
+	}
+
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, destHost)
+	if err != nil {
+		return nil, fmt.Errorf("direct DNS lookup failed for %q: %w", destHost, err)
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("direct DNS lookup returned no IPs for %q", destHost)
+	}
+	for _, a := range addrs {
+		if isBlockedDirectIP(a.IP) {
+			return nil, fmt.Errorf("direct dial blocked: %q resolved to non-public IP %s", destHost, a.IP.String())
+		}
+	}
+
+	var lastErr error
+	for _, a := range addrs {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(a.IP.String(), strconv.Itoa(destPort)))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("direct dial failed")
+	}
+	return nil, lastErr
+}
 
 type upstreamProxy struct {
 	addr     string
@@ -202,16 +296,18 @@ func dialUpstreamSOCKS5(ctx context.Context, p *upstreamProxy, destHost string, 
 }
 
 // LocalProxyForwarder runs loopback HTTP/CONNECT + SOCKS5 listeners backed by an upstream
-// SOCKS5 pool with round-robin rotation, failover, and strict fail-closed semantics.
+// SOCKS5 pool with round-robin rotation, failover, and optional SSRF-guarded direct fallback.
 type LocalProxyForwarder struct {
-	mu        sync.RWMutex
-	upstreams []*upstreamProxy
-	rr        atomic.Uint64
+	mu                  sync.RWMutex
+	upstreams           []*upstreamProxy
+	allowDirectFallback bool
+	directDialFn        func(ctx context.Context, host string, port int) (net.Conn, error)
+	rr                  atomic.Uint64
 
-	httpLn   net.Listener
-	socksLn  net.Listener
-	httpSrv  *http.Server
-	httpAddr string
+	httpLn    net.Listener
+	socksLn   net.Listener
+	httpSrv   *http.Server
+	httpAddr  string
 	socksAddr string
 
 	stopCh   chan struct{}
@@ -220,7 +316,9 @@ type LocalProxyForwarder struct {
 
 func NewLocalProxyForwarder(urls []string) (*LocalProxyForwarder, error) {
 	f := &LocalProxyForwarder{
-		stopCh: make(chan struct{}),
+		allowDirectFallback: true,
+		directDialFn:        dialDirectSafe,
+		stopCh:              make(chan struct{}),
 	}
 	if err := f.UpdateUpstreams(urls); err != nil {
 		return nil, err
@@ -268,6 +366,22 @@ func (f *LocalProxyForwarder) UpdateUpstreams(urls []string) error {
 	return nil
 }
 
+func (f *LocalProxyForwarder) SetAllowDirectFallback(allow bool) {
+	f.mu.Lock()
+	f.allowDirectFallback = allow
+	f.mu.Unlock()
+}
+
+func (f *LocalProxyForwarder) dialDirect(ctx context.Context, destHost string, destPort int) (net.Conn, error) {
+	f.mu.RLock()
+	fn := f.directDialFn
+	f.mu.RUnlock()
+	if fn == nil {
+		fn = dialDirectSafe
+	}
+	return fn(ctx, destHost, destPort)
+}
+
 func (f *LocalProxyForwarder) HTTPProxyURL() string {
 	return "http://" + f.httpAddr
 }
@@ -291,12 +405,18 @@ func (f *LocalProxyForwarder) Close() {
 	})
 }
 
-// dialViaUpstreams strictly dials through configured SOCKS5 upstreams (never direct).
+// dialViaUpstreams dials through configured Tier 1 SOCKS5 upstreams, falling back to
+// SSRF-guarded direct connection when allowDirectFallback is enabled and either the pool
+// is empty or up to maxTier1Attempts healthy upstreams fail.
 func (f *LocalProxyForwarder) dialViaUpstreams(ctx context.Context, destHost string, destPort int) (net.Conn, error) {
 	f.mu.RLock()
 	list := f.upstreams
+	allowDirect := f.allowDirectFallback
 	f.mu.RUnlock()
 	if len(list) == 0 {
+		if allowDirect {
+			return f.dialDirect(ctx, destHost, destPort)
+		}
 		return nil, errors.New("fail-closed: no upstream proxies configured")
 	}
 
@@ -304,7 +424,6 @@ func (f *LocalProxyForwarder) dialViaUpstreams(ctx context.Context, destHost str
 	start := int((f.rr.Add(1) - 1) % uint64(n))
 	now := time.Now()
 
-	// Try healthy upstreams first, then cooled-down upstreams as last resort; NEVER direct.
 	healthy := make([]*upstreamProxy, 0, n)
 	cooled := make([]*upstreamProxy, 0, n)
 	for i := 0; i < n; i++ {
@@ -315,7 +434,19 @@ func (f *LocalProxyForwarder) dialViaUpstreams(ctx context.Context, destHost str
 			healthy = append(healthy, p)
 		}
 	}
-	order := append(healthy, cooled...)
+
+	var order []*upstreamProxy
+	if allowDirect {
+		// Try at most maxTier1Attempts healthy proxies (skipping cooled-down ones), then fall back to direct.
+		limit := len(healthy)
+		if limit > maxTier1Attempts {
+			limit = maxTier1Attempts
+		}
+		order = healthy[:limit]
+	} else {
+		// Fail-closed mode: try healthy upstreams first, then cooled-down upstreams as last resort; NEVER direct.
+		order = append(healthy, cooled...)
+	}
 
 	var lastErr error
 	for _, p := range order {
@@ -331,6 +462,9 @@ func (f *LocalProxyForwarder) dialViaUpstreams(ctx context.Context, destHost str
 		}
 		p.markFailed(time.Now())
 		lastErr = err
+	}
+	if allowDirect {
+		return f.dialDirect(ctx, destHost, destPort)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all upstream proxies failed")

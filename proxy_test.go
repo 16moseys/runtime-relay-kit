@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -8,9 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // startMockSOCKS5 starts a minimal RFC 1928/1929 SOCKS5 server that records how many connections it served.
@@ -141,7 +144,8 @@ func TestLocalProxyForwarderRotationFailoverAndFailClosed(t *testing.T) {
 		t.Fatalf("expected round-robin across both live upstreams, got hits1=%d hits2=%d", hits1.Load(), hits2.Load())
 	}
 
-	// Now kill all live upstreams and verify strict fail-closed (never direct to target.URL!)
+	// Now kill all live upstreams and verify strict fail-closed when allowDirectFallback=false
+	fwd.SetAllowDirectFallback(false)
 	close1()
 	close2()
 	resp, err := cli.Get(target.URL)
@@ -150,6 +154,140 @@ func TestLocalProxyForwarderRotationFailoverAndFailClosed(t *testing.T) {
 		if resp.StatusCode == 200 {
 			t.Fatalf("expected fail-closed (502 or error), but request succeeded directly with 200")
 		}
+	}
+}
+
+func TestLocalProxyForwarderDirectFallbackAndMaxAttempts(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("direct-ok"))
+	}))
+	defer target.Close()
+
+	// Create 4 dead upstreams that immediately refuse connections, and a counter to verify
+	// direct fallback happens after at most maxTier1Attempts (2) failed proxies.
+	var directCalls atomic.Int64
+	fwd, err := NewLocalProxyForwarder([]string{
+		"socks5h://u:p@127.0.0.1:1",
+		"socks5h://u:p@127.0.0.1:2",
+		"socks5h://u:p@127.0.0.1:3",
+		"socks5h://u:p@127.0.0.1:4",
+	})
+	if err != nil {
+		t.Fatalf("NewLocalProxyForwarder: %v", err)
+	}
+	defer fwd.Close()
+
+	// Test hook: allow dialing localhost httptest server while counting direct fallbacks.
+	fwd.mu.Lock()
+	fwd.directDialFn = func(ctx context.Context, host string, port int) (net.Conn, error) {
+		directCalls.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	}
+	fwd.mu.Unlock()
+
+	proxyURL, _ := url.Parse(fwd.HTTPProxyURL())
+	cli := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	resp, err := cli.Get(target.URL)
+	if err != nil {
+		t.Fatalf("expected direct fallback to succeed, got err: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "direct-ok" {
+		t.Fatalf("unexpected direct fallback response: %d %q", resp.StatusCode, string(body))
+	}
+	if directCalls.Load() != 1 {
+		t.Fatalf("expected 1 direct dial call, got %d", directCalls.Load())
+	}
+
+	// Verify only 2 upstreams were cooled down (not all 4), proving maxTier1Attempts=2 cap.
+	cooled := 0
+	now := time.Now()
+	fwd.mu.RLock()
+	for _, u := range fwd.upstreams {
+		if u.isCooledDown(now) {
+			cooled++
+		}
+	}
+	fwd.mu.RUnlock()
+	if cooled != maxTier1Attempts {
+		t.Fatalf("expected exactly %d upstreams attempted/cooled, got %d", maxTier1Attempts, cooled)
+	}
+
+	// Empty proxy list (pool cleared by hub) -> goes straight to direct
+	_ = fwd.UpdateUpstreams(nil)
+	resp2, err := cli.Get(target.URL)
+	if err != nil {
+		t.Fatalf("expected empty-pool direct dial to succeed, got err: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != 200 || directCalls.Load() != 2 {
+		t.Fatalf("expected 200 and 2 direct calls, got status=%d calls=%d", resp2.StatusCode, directCalls.Load())
+	}
+}
+
+func TestDialDirectSafeBlocksPrivateAndMetadata(t *testing.T) {
+	blockedHosts := []string{
+		"localhost",
+		"sub.localhost",
+		"metadata.google.internal",
+		"foo.internal",
+		"foo.local",
+		"egress.scopeweaver-local.orb.local",
+		"127.0.0.1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"169.254.169.254",
+		"100.64.0.1",
+		"0.0.0.0",
+		"::1",
+		"fc00::1",
+		"fe80::1",
+		"::ffff:127.0.0.1",
+		"::ffff:169.254.169.254",
+	}
+	ctx := context.Background()
+	for _, h := range blockedHosts {
+		conn, err := dialDirectSafe(ctx, h, 80)
+		if err == nil {
+			_ = conn.Close()
+			t.Fatalf("expected dialDirectSafe to block %q, but it succeeded", h)
+		}
+	}
+	if isBlockedDirectIP(net.ParseIP("1.1.1.1")) {
+		t.Fatal("expected public IP 1.1.1.1 to be allowed")
+	}
+	if isBlockedDirectIP(net.ParseIP("2606:4700:4700::1111")) {
+		t.Fatal("expected public IPv6 to be allowed")
+	}
+}
+
+func TestWorkerAlwaysInjectsLocalProxyEvenWithZeroUpstreams(t *testing.T) {
+	w := NewWorker(LoadConfig())
+	defer w.Stop()
+
+	res := w.RunJob(JobPayload{
+		Script:     `echo "HTTP=$HTTP_PROXY ALL=$ALL_PROXY"`,
+		TimeoutSec: 10,
+	})
+	if !res.OK {
+		t.Fatalf("RunJob failed: %+v", res)
+	}
+	if !strings.Contains(res.Output, "HTTP=http://127.0.0.1:") || !strings.Contains(res.Output, "ALL=socks5h://127.0.0.1:") {
+		t.Fatalf("expected loopback proxy env vars even before config push, got %q", res.Output)
+	}
+
+	// Clearing proxies via empty config push must keep forwarder running
+	allow := true
+	w.ApplyProxyConfig(nil, &allow)
+	res2 := w.RunJob(JobPayload{
+		Script:     `echo "HTTP=$HTTP_PROXY"`,
+		TimeoutSec: 10,
+	})
+	if !res2.OK || !strings.Contains(res2.Output, "HTTP=http://127.0.0.1:") {
+		t.Fatalf("expected loopback proxy env after empty config push, got %+v", res2)
 	}
 }
 

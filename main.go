@@ -175,13 +175,14 @@ type JobResult struct {
 }
 
 type wsInboundMsg struct {
-	Type    string          `json:"type"`
-	JobID   string          `json:"jobId"`
-	Payload json.RawMessage `json:"payload"`
-	Proxies []string        `json:"proxies"`
-	ReqID   string          `json:"reqId"`
-	Status  int             `json:"status"`
-	Body    json.RawMessage `json:"body"`
+	Type                string          `json:"type"`
+	JobID               string          `json:"jobId"`
+	Payload             json.RawMessage `json:"payload"`
+	Proxies             []string        `json:"proxies"`
+	AllowDirectFallback *bool           `json:"allowDirectFallback,omitempty"`
+	ReqID               string          `json:"reqId"`
+	Status              int             `json:"status"`
+	Body                json.RawMessage `json:"body"`
 }
 
 type wsOutboundItem struct {
@@ -352,6 +353,9 @@ func NewWorker(cfg WorkerConfig) *Worker {
 		activeIntentDirs: make(map[string]int),
 		activeJobPGIDs:   make(map[int]struct{}),
 	}
+	if fwd, err := NewLocalProxyForwarder(nil); err == nil {
+		w.proxy = fwd
+	}
 	if vp, err := NewLocalVerifyProxy(w); err == nil {
 		w.verifyProxy = vp
 	}
@@ -366,21 +370,28 @@ func (w *Worker) logf(format string, args ...any) {
 }
 
 func (w *Worker) ApplyProxies(urls []string) {
-	if len(urls) == 0 {
-		return
-	}
+	w.ApplyProxyConfig(urls, nil)
+}
+
+func (w *Worker) ApplyProxyConfig(urls []string, allowDirect *bool) {
 	w.proxyMu.Lock()
 	defer w.proxyMu.Unlock()
-	if w.proxy != nil {
-		_ = w.proxy.UpdateUpstreams(urls)
+	if w.proxy == nil {
+		fwd, err := NewLocalProxyForwarder(urls)
+		if err != nil {
+			w.logf("proxy forwarder init failed: %v", err)
+			return
+		}
+		if allowDirect != nil {
+			fwd.SetAllowDirectFallback(*allowDirect)
+		}
+		w.proxy = fwd
 		return
 	}
-	fwd, err := NewLocalProxyForwarder(urls)
-	if err != nil {
-		w.logf("proxy forwarder init failed: %v", err)
-		return
+	_ = w.proxy.UpdateUpstreams(urls)
+	if allowDirect != nil {
+		w.proxy.SetAllowDirectFallback(*allowDirect)
 	}
-	w.proxy = fwd
 }
 
 func (w *Worker) proxyEnvOverrides() map[string]string {
@@ -1297,7 +1308,7 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			switch msg.Type {
 			case "config":
-				w.ApplyProxies(msg.Proxies)
+				w.ApplyProxyConfig(msg.Proxies, msg.AllowDirectFallback)
 			case "exec":
 				if msg.JobID != "" {
 					go w.handleExec(sess, msg.JobID, msg.Payload)
