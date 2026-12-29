@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -27,13 +28,65 @@ import (
 )
 
 const (
-	wsPingInterval   = 20 * time.Second
-	wsPongWait       = 75 * time.Second
-	wsWriteTimeout   = 15 * time.Second
-	wsDialTimeout    = 20 * time.Second
-	wsMaxMessageSize = 16 * 1024 * 1024
-	wsSendQueueSize  = 256
+	wsPingInterval      = 20 * time.Second
+	wsPongWait          = 75 * time.Second
+	wsWriteTimeout      = 15 * time.Second
+	wsDialTimeout       = 20 * time.Second
+	wsMaxMessageSize    = 16 * 1024 * 1024
+	wsSendQueueSize     = 256
+	wsCompressMinBytes  = 512
+	wsCompressGzipLevel = 5
 )
+
+var wsGzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, wsCompressGzipLevel)
+		return w
+	},
+}
+
+func compressWSJSON(raw []byte) (int, []byte) {
+	if len(raw) < wsCompressMinBytes {
+		return websocket.TextMessage, raw
+	}
+	var buf bytes.Buffer
+	gw := wsGzipWriterPool.Get().(*gzip.Writer)
+	gw.Reset(&buf)
+	_, werr := gw.Write(raw)
+	cerr := gw.Close()
+	wsGzipWriterPool.Put(gw)
+	if werr != nil || cerr != nil || buf.Len() >= len(raw) {
+		return websocket.TextMessage, raw
+	}
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	return websocket.BinaryMessage, out
+}
+
+func decodeWSFrame(msgType int, data []byte) ([]byte, error) {
+	if msgType == websocket.TextMessage {
+		return data, nil
+	}
+	if msgType != websocket.BinaryMessage {
+		return nil, nil
+	}
+	if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+		gr, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		defer gr.Close()
+		plain, err := io.ReadAll(io.LimitReader(gr, wsMaxMessageSize+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(plain) > wsMaxMessageSize {
+			return nil, errors.New("decompressed websocket frame exceeds limit")
+		}
+		return plain, nil
+	}
+	return data, nil
+}
 
 type WorkerConfig struct {
 	HubURL             string
@@ -259,10 +312,11 @@ func (s *wsSession) sendJSON(v any) bool {
 	if err != nil {
 		return false
 	}
+	msgType, wire := compressWSJSON(b)
 	select {
 	case <-s.closedCh:
 		return false
-	case s.sendCh <- wsOutboundItem{msgType: websocket.TextMessage, payload: b}:
+	case s.sendCh <- wsOutboundItem{msgType: msgType, payload: wire}:
 		return true
 	default:
 		s.closeNow()
@@ -1340,6 +1394,7 @@ func (w *Worker) Run(ctx context.Context) error {
 			"type":           "hello",
 			"maxConcurrency": w.cfg.MaxConcurrency,
 			"uptimeSec":      int(time.Since(w.startedAt).Seconds()),
+			"compression":    []string{"gzip"},
 		})
 
 		for {
@@ -1348,11 +1403,15 @@ func (w *Worker) Run(ctx context.Context) error {
 				break
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
-			if msgType != websocket.TextMessage {
+			if msgType != websocket.TextMessage && msgType != websocket.BinaryMessage {
+				continue
+			}
+			plain, derr := decodeWSFrame(msgType, data)
+			if derr != nil || len(plain) == 0 {
 				continue
 			}
 			var msg wsInboundMsg
-			if err := json.Unmarshal(data, &msg); err != nil {
+			if err := json.Unmarshal(plain, &msg); err != nil {
 				continue
 			}
 			switch msg.Type {

@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // startMockSOCKS5 starts a minimal RFC 1928/1929 SOCKS5 server that records how many connections it served.
@@ -409,5 +411,21 @@ func TestProxyBypassAndTrafficStats(t *testing.T) {
 	}
 	if fwd.DrainTrafficSnapshot(10) != nil {
 		t.Fatal("expected second drain to be nil")
+	}
+}
+
+func TestWorkerWSGzipRoundtrip(t *testing.T) {
+	small := []byte(`{"type":"hello"}`)
+	if mt, wire := compressWSJSON(small); mt != websocket.TextMessage || string(wire) != string(small) {
+		t.Fatalf("expected small message to stay text")
+	}
+	big := []byte(`{"type":"result","output":"` + strings.Repeat("compressed-worker-output ", 80) + `"}`)
+	mt, wire := compressWSJSON(big)
+	if mt != websocket.BinaryMessage || len(wire) >= len(big) {
+		t.Fatalf("expected compressed binary frame smaller than %d, got mt=%d len=%d", len(big), mt, len(wire))
+	}
+	plain, err := decodeWSFrame(mt, wire)
+	if err != nil || string(plain) != string(big) {
+		t.Fatalf("decodeWSFrame failed: err=%v match=%v", err, string(plain) == string(big))
 	}
 }
