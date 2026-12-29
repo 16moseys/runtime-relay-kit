@@ -325,6 +325,10 @@ func TestMatchBypassDomain(t *testing.T) {
 		"cdn-lfs.hf.co",
 		"web.archive.org",
 		"cdn.jsdelivr.net",
+		"downloads.marketplace.jetbrains.com",
+		"downloads.mspilot.io",
+		"videos.autopallet.bot",
+		"dl.example.org",
 	}
 	for _, h := range shouldMatch {
 		if !matchBypassDomain(h, pats) {
@@ -346,6 +350,24 @@ func TestMatchBypassDomain(t *testing.T) {
 	for _, h := range shouldNotMatch {
 		if matchBypassDomain(h, pats) {
 			t.Errorf("expected %q NOT to match bypass domains", h)
+		}
+	}
+
+	// Verify Surge ".example.com" root+subdomain, DOMAIN-WILDCARD globs, and hard-exclude override
+	m := newBypassMatcher([]string{
+		".r2.dev",
+		"*.s3.*.backblazeb2.com",
+		"ftp.??.debian.org",
+		"*.github.com", // even if explicitly passed, api.github.com must stay excluded
+	})
+	for _, h := range []string{"r2.dev", "pub-123.r2.dev", "bucket.s3.us-west-004.backblazeb2.com", "ftp.us.debian.org"} {
+		if !m.Match(h) {
+			t.Errorf("expected %q to match Surge/glob rules", h)
+		}
+	}
+	for _, h := range []string{"api.github.com", "ftp.usa.debian.org", "notr2.dev"} {
+		if m.Match(h) {
+			t.Errorf("expected %q NOT to match Surge/glob/hard-exclude rules", h)
 		}
 	}
 }

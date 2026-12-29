@@ -36,6 +36,15 @@ var DefaultProxyBypassDomains = []string{
 	"web.archive.org", "*.archive.org", "index.commoncrawl.org", "*.commoncrawl.org", "dns.google", "cloudflare-dns.com",
 	// Public frontend static library CDNs
 	"cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com", "fonts.gstatic.com",
+	// Download & media subdomain prefixes
+	"downloads.*", "download.*", "dl.*", "releases.*", "media.*", "video.*", "videos.*",
+}
+
+var hardBypassExcludedHosts = map[string]struct{}{
+	"api.github.com":     {},
+	"crt.sh":             {},
+	"otx.alienvault.com": {},
+	"urlscan.io":         {},
 }
 
 func normalizeDomainPatterns(patterns []string) []string {
@@ -55,25 +64,105 @@ func normalizeDomainPatterns(patterns []string) []string {
 	return out
 }
 
-func matchBypassDomain(host string, patterns []string) bool {
-	if len(patterns) == 0 {
+// matchDomainGlob matches ASCII/UTF-8 lowercase hostnames against '*' (0+ chars) and '?' (1 char).
+func matchDomainGlob(pattern, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[si]) {
+			pi++
+			si++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+type bypassMatcher struct {
+	exact     map[string]struct{}
+	suffix    map[string]struct{} // matches subdomains only (e.g. "example.com" matches "a.example.com")
+	wildcards []string            // glob patterns containing '*' or '?'
+}
+
+func newBypassMatcher(patterns []string) *bypassMatcher {
+	m := &bypassMatcher{
+		exact:  make(map[string]struct{}),
+		suffix: make(map[string]struct{}),
+	}
+	for _, pat := range normalizeDomainPatterns(patterns) {
+		if strings.HasPrefix(pat, ".") {
+			// Surge DOMAIN-SET ".example.com" matches both root and any subdomain.
+			base := strings.TrimPrefix(pat, ".")
+			if base != "" && !strings.ContainsAny(base, "*?") {
+				m.exact[base] = struct{}{}
+				m.suffix[base] = struct{}{}
+				continue
+			}
+		}
+		if strings.HasPrefix(pat, "*.") {
+			base := strings.TrimPrefix(pat, "*.")
+			if base != "" && !strings.ContainsAny(base, "*?") {
+				m.suffix[base] = struct{}{}
+				continue
+			}
+		}
+		if strings.ContainsAny(pat, "*?") {
+			m.wildcards = append(m.wildcards, pat)
+			continue
+		}
+		m.exact[pat] = struct{}{}
+	}
+	return m
+}
+
+func (m *bypassMatcher) Match(host string) bool {
+	if m == nil || (len(m.exact) == 0 && len(m.suffix) == 0 && len(m.wildcards) == 0) {
 		return false
 	}
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if h == "" || net.ParseIP(h) != nil {
 		return false
 	}
-	for _, pat := range patterns {
-		if strings.HasPrefix(pat, "*.") {
-			suffix := pat[1:] // ".example.com"
-			if len(h) > len(suffix) && strings.HasSuffix(h, suffix) {
-				return true
-			}
-		} else if h == pat {
+	if _, excluded := hardBypassExcludedHosts[h]; excluded {
+		return false
+	}
+	if _, ok := m.exact[h]; ok {
+		return true
+	}
+	// Check parent labels for suffix match (O(labels), matches subdomains only).
+	for idx := strings.IndexByte(h, '.'); idx != -1; {
+		parent := h[idx+1:]
+		if _, ok := m.suffix[parent]; ok {
+			return true
+		}
+		next := strings.IndexByte(parent, '.')
+		if next == -1 {
+			break
+		}
+		idx += 1 + next
+	}
+	for _, wc := range m.wildcards {
+		if matchDomainGlob(wc, h) {
 			return true
 		}
 	}
 	return false
+}
+
+func matchBypassDomain(host string, patterns []string) bool {
+	return newBypassMatcher(patterns).Match(host)
 }
 
 type ProxyTrafficDelta struct {
@@ -362,7 +451,7 @@ type LocalProxyForwarder struct {
 	mu                  sync.RWMutex
 	upstreams           []*upstreamProxy
 	allowDirectFallback bool
-	bypassDomains       []string
+	bypassMatcher       *bypassMatcher
 	directDialFn        func(ctx context.Context, host string, port int) (net.Conn, error)
 	rr                  atomic.Uint64
 
@@ -386,7 +475,7 @@ type LocalProxyForwarder struct {
 func NewLocalProxyForwarder(urls []string) (*LocalProxyForwarder, error) {
 	f := &LocalProxyForwarder{
 		allowDirectFallback: true,
-		bypassDomains:       normalizeDomainPatterns(DefaultProxyBypassDomains),
+		bypassMatcher:       newBypassMatcher(DefaultProxyBypassDomains),
 		directDialFn:        dialDirectSafe,
 		socks5ByHost:        make(map[string]int64),
 		stopCh:              make(chan struct{}),
@@ -444,9 +533,9 @@ func (f *LocalProxyForwarder) SetAllowDirectFallback(allow bool) {
 }
 
 func (f *LocalProxyForwarder) SetBypassDomains(domains []string) {
-	cleaned := normalizeDomainPatterns(domains)
+	matcher := newBypassMatcher(domains)
 	f.mu.Lock()
-	f.bypassDomains = cleaned
+	f.bypassMatcher = matcher
 	f.mu.Unlock()
 }
 
@@ -571,10 +660,10 @@ func (f *LocalProxyForwarder) dialViaUpstreams(ctx context.Context, destHost str
 	f.mu.RLock()
 	list := f.upstreams
 	allowDirect := f.allowDirectFallback
-	bypass := f.bypassDomains
+	matcher := f.bypassMatcher
 	f.mu.RUnlock()
 
-	if matchBypassDomain(destHost, bypass) {
+	if matcher.Match(destHost) {
 		conn, err := f.dialDirect(ctx, destHost, destPort)
 		return conn, true, err
 	}
