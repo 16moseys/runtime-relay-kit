@@ -281,7 +281,7 @@ func TestWorkerAlwaysInjectsLocalProxyEvenWithZeroUpstreams(t *testing.T) {
 
 	// Clearing proxies via empty config push must keep forwarder running
 	allow := true
-	w.ApplyProxyConfig(nil, &allow)
+	w.ApplyProxyConfig(nil, &allow, nil)
 	res2 := w.RunJob(JobPayload{
 		Script:     `echo "HTTP=$HTTP_PROXY"`,
 		TimeoutSec: 10,
@@ -308,5 +308,106 @@ func TestWorkerInjectsLocalProxyEnvWithoutCredentials(t *testing.T) {
 	}
 	if strings.Contains(res.Output, "secretuser") || strings.Contains(res.Output, "secretpass") {
 		t.Fatalf("upstream proxy credentials leaked into child env: %q", res.Output)
+	}
+}
+
+func TestMatchBypassDomain(t *testing.T) {
+	pats := normalizeDomainPatterns(DefaultProxyBypassDomains)
+	shouldMatch := []string{
+		"github.com",
+		"CODELOAD.GITHUB.COM",
+		"raw.githubusercontent.com",
+		"objects.githubusercontent.com.",
+		"ghcr.io",
+		"registry-1.docker.io",
+		"cdn-lfs.hf.co",
+		"web.archive.org",
+		"cdn.jsdelivr.net",
+	}
+	for _, h := range shouldMatch {
+		if !matchBypassDomain(h, pats) {
+			t.Errorf("expected %q to match bypass domains", h)
+		}
+	}
+	shouldNotMatch := []string{
+		"api.github.com",
+		"crt.sh",
+		"otx.alienvault.com",
+		"urlscan.io",
+		"evilgithub.com",
+		"target.github.io",
+		"example.com",
+		"1.2.3.4",
+		"127.0.0.1",
+		"my-app.pages.dev",
+	}
+	for _, h := range shouldNotMatch {
+		if matchBypassDomain(h, pats) {
+			t.Errorf("expected %q NOT to match bypass domains", h)
+		}
+	}
+}
+
+func TestProxyBypassAndTrafficStats(t *testing.T) {
+	// Start an HTTP echo server on loopback
+	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("hello-bypass-world"))
+	}))
+	defer echoSrv.Close()
+	echoAddr := strings.TrimPrefix(echoSrv.URL, "http://")
+
+	// Start forwarder with a dead SOCKS5 upstream and allowDirectFallback=false (fail-closed)
+	fwd, err := NewLocalProxyForwarder([]string{"socks5h://127.0.0.1:1"})
+	if err != nil {
+		t.Fatalf("NewLocalProxyForwarder: %v", err)
+	}
+	defer fwd.Close()
+	fwd.SetAllowDirectFallback(false)
+
+	var directCalled atomic.Int32
+	fwd.directDialFn = func(ctx context.Context, host string, port int) (net.Conn, error) {
+		directCalled.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, "tcp", echoAddr)
+	}
+
+	proxyURL, _ := url.Parse(fwd.HTTPProxyURL())
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+
+	// Bypassed domain must succeed via directDialFn even when allowDirectFallback=false and SOCKS5 is dead.
+	resp, err := client.Get("http://raw.githubusercontent.com/test")
+	if err != nil {
+		t.Fatalf("bypassed host request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "hello-bypass-world" {
+		t.Fatalf("unexpected body: %q", string(body))
+	}
+	if directCalled.Load() != 1 {
+		t.Fatalf("expected directDialFn called once, got %d", directCalled.Load())
+	}
+
+	// Non-bypassed domain must fail closed (502) because SOCKS5 is dead and allowDirectFallback=false.
+	resp2, err := client.Get("http://target.example.com/secret")
+	if err == nil {
+		_ = resp2.Body.Close()
+		if resp2.StatusCode == http.StatusOK {
+			t.Fatalf("expected non-bypassed host to fail closed, got 200")
+		}
+	}
+
+	// Verify traffic snapshot captured the direct request and resets on drain.
+	delta := fwd.DrainTrafficSnapshot(10)
+	if delta == nil {
+		t.Fatal("expected non-nil traffic delta")
+	}
+	if delta.DirectConns != 1 || delta.DirectBytes < int64(len("hello-bypass-world")) {
+		t.Fatalf("unexpected direct traffic delta: %+v", delta)
+	}
+	if fwd.DrainTrafficSnapshot(10) != nil {
+		t.Fatal("expected second drain to be nil")
 	}
 }

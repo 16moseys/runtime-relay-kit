@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,10 +19,70 @@ import (
 )
 
 const (
-	upstreamDialTimeout = 10 * time.Second
-	upstreamCooldown    = 30 * time.Second
-	maxTier1Attempts    = 2
+	upstreamDialTimeout   = 10 * time.Second
+	upstreamCooldown      = 30 * time.Second
+	maxTier1Attempts      = 2
+	maxLocalTrackedHosts  = 500
 )
+
+var DefaultProxyBypassDomains = []string{
+	// GitHub & GHCR bulk transfer hosts (keep api.github.com on SOCKS5 to avoid 60 req/h/IP limit)
+	"github.com", "codeload.github.com", "uploads.github.com", "*.githubusercontent.com", "ghcr.io", "*.ghcr.io",
+	// Container registries
+	"docker.io", "*.docker.io", "*.docker.com", "quay.io", "*.quay.io", "gcr.io", "*.gcr.io", "*.pkg.dev", "mcr.microsoft.com",
+	// AI & package registries
+	"huggingface.co", "*.huggingface.co", "*.hf.co", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org",
+	// Public bulk OSINT archive & DoH sources (keep strict IP-rate-limited small APIs like crt.sh/otx/urlscan on SOCKS5)
+	"web.archive.org", "*.archive.org", "index.commoncrawl.org", "*.commoncrawl.org", "dns.google", "cloudflare-dns.com",
+	// Public frontend static library CDNs
+	"cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com", "fonts.gstatic.com",
+}
+
+func normalizeDomainPatterns(patterns []string) []string {
+	seen := make(map[string]struct{}, len(patterns))
+	out := make([]string, 0, len(patterns))
+	for _, raw := range patterns {
+		p := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+func matchBypassDomain(host string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" || net.ParseIP(h) != nil {
+		return false
+	}
+	for _, pat := range patterns {
+		if strings.HasPrefix(pat, "*.") {
+			suffix := pat[1:] // ".example.com"
+			if len(h) > len(suffix) && strings.HasSuffix(h, suffix) {
+				return true
+			}
+		} else if h == pat {
+			return true
+		}
+	}
+	return false
+}
+
+type ProxyTrafficDelta struct {
+	Socks5Bytes    int64            `json:"socks5Bytes"`
+	DirectBytes    int64            `json:"directBytes"`
+	Socks5Conns    int64            `json:"socks5Conns"`
+	DirectConns    int64            `json:"directConns"`
+	TopSocks5Hosts map[string]int64 `json:"topSocks5Hosts,omitempty"`
+}
 
 var (
 	cgnatNet     = mustParseCIDR("100.64.0.0/10")
@@ -301,8 +362,16 @@ type LocalProxyForwarder struct {
 	mu                  sync.RWMutex
 	upstreams           []*upstreamProxy
 	allowDirectFallback bool
+	bypassDomains       []string
 	directDialFn        func(ctx context.Context, host string, port int) (net.Conn, error)
 	rr                  atomic.Uint64
+
+	trafficMu    sync.Mutex
+	socks5Bytes  int64
+	directBytes  int64
+	socks5Conns  int64
+	directConns  int64
+	socks5ByHost map[string]int64
 
 	httpLn    net.Listener
 	socksLn   net.Listener
@@ -317,7 +386,9 @@ type LocalProxyForwarder struct {
 func NewLocalProxyForwarder(urls []string) (*LocalProxyForwarder, error) {
 	f := &LocalProxyForwarder{
 		allowDirectFallback: true,
+		bypassDomains:       normalizeDomainPatterns(DefaultProxyBypassDomains),
 		directDialFn:        dialDirectSafe,
+		socks5ByHost:        make(map[string]int64),
 		stopCh:              make(chan struct{}),
 	}
 	if err := f.UpdateUpstreams(urls); err != nil {
@@ -372,6 +443,93 @@ func (f *LocalProxyForwarder) SetAllowDirectFallback(allow bool) {
 	f.mu.Unlock()
 }
 
+func (f *LocalProxyForwarder) SetBypassDomains(domains []string) {
+	cleaned := normalizeDomainPatterns(domains)
+	f.mu.Lock()
+	f.bypassDomains = cleaned
+	f.mu.Unlock()
+}
+
+func (f *LocalProxyForwarder) recordTraffic(host string, usedDirect bool, conns int64, nBytes int64) {
+	f.trafficMu.Lock()
+	defer f.trafficMu.Unlock()
+	if usedDirect {
+		f.directConns += conns
+		if nBytes > 0 {
+			f.directBytes += nBytes
+		}
+		return
+	}
+	f.socks5Conns += conns
+	if nBytes > 0 {
+		f.socks5Bytes += nBytes
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if h != "" {
+			if _, ok := f.socks5ByHost[h]; ok || len(f.socks5ByHost) < maxLocalTrackedHosts {
+				f.socks5ByHost[h] += nBytes
+			}
+		}
+	}
+}
+
+func (f *LocalProxyForwarder) DrainTrafficSnapshot(topN int) *ProxyTrafficDelta {
+	f.trafficMu.Lock()
+	sBytes := f.socks5Bytes
+	dBytes := f.directBytes
+	sConns := f.socks5Conns
+	dConns := f.directConns
+	hostMap := f.socks5ByHost
+	if sBytes == 0 && dBytes == 0 && sConns == 0 && dConns == 0 {
+		f.trafficMu.Unlock()
+		return nil
+	}
+	f.socks5Bytes = 0
+	f.directBytes = 0
+	f.socks5Conns = 0
+	f.directConns = 0
+	f.socks5ByHost = make(map[string]int64)
+	f.trafficMu.Unlock()
+
+	if topN <= 0 {
+		topN = 20
+	}
+	var topHosts map[string]int64
+	if len(hostMap) > 0 {
+		type kv struct {
+			h string
+			b int64
+		}
+		items := make([]kv, 0, len(hostMap))
+		for h, b := range hostMap {
+			if b > 0 {
+				items = append(items, kv{h: h, b: b})
+			}
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].b != items[j].b {
+				return items[i].b > items[j].b
+			}
+			return items[i].h < items[j].h
+		})
+		if len(items) > topN {
+			items = items[:topN]
+		}
+		if len(items) > 0 {
+			topHosts = make(map[string]int64, len(items))
+			for _, it := range items {
+				topHosts[it.h] = it.b
+			}
+		}
+	}
+	return &ProxyTrafficDelta{
+		Socks5Bytes:    sBytes,
+		DirectBytes:    dBytes,
+		Socks5Conns:    sConns,
+		DirectConns:    dConns,
+		TopSocks5Hosts: topHosts,
+	}
+}
+
 func (f *LocalProxyForwarder) dialDirect(ctx context.Context, destHost string, destPort int) (net.Conn, error) {
 	f.mu.RLock()
 	fn := f.directDialFn
@@ -405,19 +563,28 @@ func (f *LocalProxyForwarder) Close() {
 	})
 }
 
-// dialViaUpstreams dials through configured Tier 1 SOCKS5 upstreams, falling back to
-// SSRF-guarded direct connection when allowDirectFallback is enabled and either the pool
-// is empty or up to maxTier1Attempts healthy upstreams fail.
-func (f *LocalProxyForwarder) dialViaUpstreams(ctx context.Context, destHost string, destPort int) (net.Conn, error) {
+// dialViaUpstreams dials through configured Tier 1 SOCKS5 upstreams, bypassing SOCKS5
+// via SSRF-guarded direct connection for configured public high-volume bypass domains,
+// and falling back to direct when allowDirectFallback is enabled.
+// Returns (conn, usedDirect, err).
+func (f *LocalProxyForwarder) dialViaUpstreams(ctx context.Context, destHost string, destPort int) (net.Conn, bool, error) {
 	f.mu.RLock()
 	list := f.upstreams
 	allowDirect := f.allowDirectFallback
+	bypass := f.bypassDomains
 	f.mu.RUnlock()
+
+	if matchBypassDomain(destHost, bypass) {
+		conn, err := f.dialDirect(ctx, destHost, destPort)
+		return conn, true, err
+	}
+
 	if len(list) == 0 {
 		if allowDirect {
-			return f.dialDirect(ctx, destHost, destPort)
+			conn, err := f.dialDirect(ctx, destHost, destPort)
+			return conn, true, err
 		}
-		return nil, errors.New("fail-closed: no upstream proxies configured")
+		return nil, false, errors.New("fail-closed: no upstream proxies configured")
 	}
 
 	n := len(list)
@@ -451,25 +618,26 @@ func (f *LocalProxyForwarder) dialViaUpstreams(ctx context.Context, destHost str
 	var lastErr error
 	for _, p := range order {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
 		conn, err := dialUpstreamSOCKS5(dialCtx, p, destHost, destPort)
 		cancel()
 		if err == nil {
 			p.markOK()
-			return conn, nil
+			return conn, false, nil
 		}
 		p.markFailed(time.Now())
 		lastErr = err
 	}
 	if allowDirect {
-		return f.dialDirect(ctx, destHost, destPort)
+		conn, err := f.dialDirect(ctx, destHost, destPort)
+		return conn, true, err
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all upstream proxies failed")
 	}
-	return nil, fmt.Errorf("fail-closed: all %d upstream proxies failed: %w", len(order), lastErr)
+	return nil, false, fmt.Errorf("fail-closed: all %d upstream proxies failed: %w", len(order), lastErr)
 }
 
 func parseHostPort(hostport string, defaultPort int) (string, int, error) {
@@ -490,7 +658,7 @@ func (f *LocalProxyForwarder) handleHTTP(w http.ResponseWriter, r *http.Request)
 			http.Error(w, "bad target host", http.StatusBadRequest)
 			return
 		}
-		upConn, err := f.dialViaUpstreams(r.Context(), host, port)
+		upConn, usedDirect, err := f.dialViaUpstreams(r.Context(), host, port)
 		if err != nil {
 			http.Error(w, "upstream proxy unavailable", http.StatusBadGateway)
 			return
@@ -507,7 +675,8 @@ func (f *LocalProxyForwarder) handleHTTP(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-		relayBidirectional(clientConn, bufRW.Reader, upConn)
+		nBytes := relayBidirectional(clientConn, bufRW.Reader, upConn)
+		f.recordTraffic(host, usedDirect, 1, nBytes)
 		return
 	}
 
@@ -519,13 +688,20 @@ func (f *LocalProxyForwarder) handleHTTP(w http.ResponseWriter, r *http.Request)
 	if targetURL.Host == "" {
 		targetURL.Host = r.Host
 	}
+	var (
+		plainUsedDirect bool
+		plainHost       string
+	)
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			h, p, err := parseHostPort(addr, 80)
 			if err != nil {
 				return nil, err
 			}
-			return f.dialViaUpstreams(ctx, h, p)
+			conn, ud, derr := f.dialViaUpstreams(ctx, h, p)
+			plainUsedDirect = ud
+			plainHost = h
+			return conn, derr
 		},
 		DisableKeepAlives: true,
 	}
@@ -546,7 +722,11 @@ func (f *LocalProxyForwarder) handleHTTP(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	copied, _ := io.Copy(w, resp.Body)
+	if r.ContentLength > 0 {
+		copied += r.ContentLength
+	}
+	f.recordTraffic(plainHost, plainUsedDirect, 1, copied)
 }
 
 func (f *LocalProxyForwarder) serveSOCKS5() {
@@ -625,7 +805,7 @@ func (f *LocalProxyForwarder) handleSOCKS5Conn(client net.Conn) {
 	destPort := int(binary.BigEndian.Uint16(portBuf[:]))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	upConn, err := f.dialViaUpstreams(ctx, destHost, destPort)
+	upConn, usedDirect, err := f.dialViaUpstreams(ctx, destHost, destPort)
 	cancel()
 	if err != nil {
 		_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -636,30 +816,35 @@ func (f *LocalProxyForwarder) handleSOCKS5Conn(client net.Conn) {
 		return
 	}
 	_ = client.SetDeadline(time.Time{})
-	relayBidirectional(client, nil, upConn)
+	nBytes := relayBidirectional(client, nil, upConn)
+	f.recordTraffic(destHost, usedDirect, 1, nBytes)
 }
 
-func relayBidirectional(client net.Conn, clientReader *bufio.Reader, upstream net.Conn) {
+func relayBidirectional(client net.Conn, clientReader *bufio.Reader, upstream net.Conn) int64 {
 	defer client.Close()
 	defer upstream.Close()
+	var total atomic.Int64
 	done := make(chan struct{}, 2)
 	go func() {
 		var r io.Reader = client
 		if clientReader != nil {
 			r = clientReader
 		}
-		_, _ = io.Copy(upstream, r)
+		n, _ := io.Copy(upstream, r)
+		total.Add(n)
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(client, upstream)
+		n, _ := io.Copy(client, upstream)
+		total.Add(n)
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	<-done
+	return total.Load()
 }

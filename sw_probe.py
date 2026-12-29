@@ -28,6 +28,48 @@ except ImportError:
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 WS_RE = re.compile(r"\s+")
 MAX_BODY_BYTES = 256 * 1024
+_BINARY_CT_PREFIXES = ("image/", "video/", "audio/", "font/")
+_BINARY_CT_EXACT = frozenset({
+    "application/octet-stream",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-tar",
+    "application/x-bzip2",
+    "application/x-xz",
+    "application/x-7z-compressed",
+    "application/x-rar-compressed",
+    "application/pdf",
+    "application/wasm",
+    "application/java-archive",
+    "application/vnd.android.package-archive",
+})
+
+
+def is_binary_content_type(content_type: str) -> bool:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if not ct:
+        return False
+    if ct in _BINARY_CT_EXACT:
+        return True
+    return ct.startswith(_BINARY_CT_PREFIXES)
+
+
+def _read_cffi_bounded(resp, max_bytes: int) -> bytes:
+    iter_fn = getattr(resp, "iter_content", None)
+    if callable(iter_fn):
+        buf = bytearray()
+        for chunk in iter_fn(chunk_size=16384):
+            if not chunk:
+                continue
+            rem = max_bytes - len(buf)
+            if rem <= 0:
+                break
+            buf.extend(chunk[:rem])
+            if len(buf) >= max_bytes:
+                break
+        return bytes(buf)
+    return (getattr(resp, "content", None) or b"")[:max_bytes]
 
 
 def extract_title(body: str) -> str:
@@ -95,23 +137,36 @@ def _fetch_once(
             allow_redirects=follow_redirects,
             impersonate=impersonate,
             verify=verify_tls,
+            stream=True,
         )
-        raw_bytes = (resp.content or b"")[:MAX_BODY_BYTES]
-        text = raw_bytes.decode("utf-8", errors="replace")
-        hdrs = {k.lower(): v for k, v in resp.headers.items()}
-        cl_hdr = hdrs.get("content-length", "")
-        content_length = int(cl_hdr) if cl_hdr.isdigit() else len(resp.content or b"")
-        return {
-            "url": url,
-            "final_url": str(resp.url),
-            "status": int(resp.status_code),
-            "title": extract_title(text),
-            "server": hdrs.get("server", ""),
-            "content_type": hdrs.get("content-type", "").split(";")[0].strip(),
-            "content_length": content_length,
-            "location": hdrs.get("location", ""),
-            "elapsed_ms": int((time.monotonic() - t0) * 1000),
-        }
+        try:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            content_type = hdrs.get("content-type", "").split(";")[0].strip()
+            if method.upper() == "HEAD" or is_binary_content_type(content_type):
+                raw_bytes = b""
+            else:
+                raw_bytes = _read_cffi_bounded(resp, MAX_BODY_BYTES)
+            text = raw_bytes.decode("utf-8", errors="replace")
+            cl_hdr = hdrs.get("content-length", "")
+            content_length = int(cl_hdr) if cl_hdr.isdigit() else len(raw_bytes)
+            return {
+                "url": url,
+                "final_url": str(resp.url),
+                "status": int(resp.status_code),
+                "title": extract_title(text),
+                "server": hdrs.get("server", ""),
+                "content_type": content_type,
+                "content_length": content_length,
+                "location": hdrs.get("location", ""),
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     # Fallback to stdlib urllib when curl_cffi is unavailable (e.g. local unit tests).
     ctx = None
@@ -133,9 +188,13 @@ def _fetch_once(
     req = urllib.request.Request(url, headers=headers, method=method)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw_bytes = resp.read(MAX_BODY_BYTES)
-            text = raw_bytes.decode("utf-8", errors="replace")
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            content_type = hdrs.get("content-type", "").split(";")[0].strip()
+            if method.upper() == "HEAD" or is_binary_content_type(content_type):
+                raw_bytes = b""
+            else:
+                raw_bytes = resp.read(MAX_BODY_BYTES)
+            text = raw_bytes.decode("utf-8", errors="replace")
             cl_hdr = hdrs.get("content-length", "")
             content_length = int(cl_hdr) if cl_hdr.isdigit() else len(raw_bytes)
             return {
@@ -144,15 +203,19 @@ def _fetch_once(
                 "status": int(resp.status),
                 "title": extract_title(text),
                 "server": hdrs.get("server", ""),
-                "content_type": hdrs.get("content-type", "").split(";")[0].strip(),
+                "content_type": content_type,
                 "content_length": content_length,
                 "location": hdrs.get("location", ""),
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             }
     except urllib.error.HTTPError as e:
-        raw_bytes = e.read(MAX_BODY_BYTES) if e.fp else b""
-        text = raw_bytes.decode("utf-8", errors="replace")
         hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+        content_type = hdrs.get("content-type", "").split(";")[0].strip()
+        if method.upper() == "HEAD" or is_binary_content_type(content_type) or not e.fp:
+            raw_bytes = b""
+        else:
+            raw_bytes = e.read(MAX_BODY_BYTES)
+        text = raw_bytes.decode("utf-8", errors="replace")
         cl_hdr = hdrs.get("content-length", "")
         content_length = int(cl_hdr) if cl_hdr.isdigit() else len(raw_bytes)
         return {
@@ -161,7 +224,7 @@ def _fetch_once(
             "status": int(e.code),
             "title": extract_title(text),
             "server": hdrs.get("server", ""),
-            "content_type": hdrs.get("content-type", "").split(";")[0].strip(),
+            "content_type": content_type,
             "content_length": content_length,
             "location": hdrs.get("location", ""),
             "elapsed_ms": int((time.monotonic() - t0) * 1000),

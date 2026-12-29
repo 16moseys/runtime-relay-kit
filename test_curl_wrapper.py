@@ -28,6 +28,7 @@ class CurlWrapperTests(unittest.TestCase):
         env = os.environ.copy()
         env.pop("CURL_RAW", None)
         env.pop("CURL_IMPERSONATE", None)
+        env.pop("CURL_MAX_FILESIZE", None)
         if env_extra:
             env.update(env_extra)
         proc = subprocess.run(
@@ -43,7 +44,7 @@ class CurlWrapperTests(unittest.TestCase):
         out = self.run_wrapper(["-sS", "https://example.com"])
         self.assertEqual(
             out,
-            ["--compressed", "--impersonate", "chrome154", "-sS", "https://example.com"],
+            ["--compressed", "--impersonate", "chrome154", "--max-filesize", "52428800", "-sS", "https://example.com"],
         )
 
     def test_post_drops_upgrade_insecure_requests(self):
@@ -56,6 +57,8 @@ class CurlWrapperTests(unittest.TestCase):
                 "chrome154",
                 "-H",
                 "Upgrade-Insecure-Requests:",
+                "--max-filesize",
+                "52428800",
                 "-X",
                 "POST",
                 "-d",
@@ -67,14 +70,20 @@ class CurlWrapperTests(unittest.TestCase):
     def test_post_preserves_explicit_upgrade_insecure_requests(self):
         out = self.run_wrapper(["-d", "x=1", "-H", "Upgrade-Insecure-Requests: 1", "https://example.com"])
         self.assertNotIn("Upgrade-Insecure-Requests:", out)
-        self.assertEqual(out[:3], ["--compressed", "--impersonate", "chrome154"])
+        self.assertEqual(out[:5], ["--compressed", "--impersonate", "chrome154", "--max-filesize", "52428800"])
 
-    def test_respects_explicit_compressed_and_impersonate(self):
+    def test_respects_explicit_compressed_impersonate_and_max_filesize(self):
         out1 = self.run_wrapper(["--no-compressed", "https://example.com"])
-        self.assertEqual(out1, ["--impersonate", "chrome154", "--no-compressed", "https://example.com"])
+        self.assertEqual(out1, ["--impersonate", "chrome154", "--max-filesize", "52428800", "--no-compressed", "https://example.com"])
 
         out2 = self.run_wrapper(["--impersonate", "firefox135", "https://example.com"])
-        self.assertEqual(out2, ["--impersonate", "firefox135", "https://example.com"])
+        self.assertEqual(out2, ["--max-filesize", "52428800", "--impersonate", "firefox135", "https://example.com"])
+
+        out3 = self.run_wrapper(["--max-filesize", "1048576", "https://example.com"])
+        self.assertEqual(out3, ["--compressed", "--impersonate", "chrome154", "--max-filesize", "1048576", "https://example.com"])
+
+        out4 = self.run_wrapper(["https://example.com"], env_extra={"CURL_MAX_FILESIZE": "0"})
+        self.assertEqual(out4, ["--compressed", "--impersonate", "chrome154", "https://example.com"])
 
     def test_version_and_help_passthrough(self):
         self.assertEqual(self.run_wrapper(["--version"]), ["--version"])
@@ -82,7 +91,7 @@ class CurlWrapperTests(unittest.TestCase):
 
     def test_custom_profile_env(self):
         out = self.run_wrapper(["https://example.com"], env_extra={"CURL_IMPERSONATE": "chrome136"})
-        self.assertEqual(out, ["--compressed", "--impersonate", "chrome136", "https://example.com"])
+        self.assertEqual(out, ["--compressed", "--impersonate", "chrome136", "--max-filesize", "52428800", "https://example.com"])
 
     def test_curl_raw_uses_system_curl(self):
         proc = subprocess.run(

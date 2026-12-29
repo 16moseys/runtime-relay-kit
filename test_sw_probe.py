@@ -107,8 +107,66 @@ class TestSwProbe(unittest.TestCase):
             res = sw_probe.probe_target("example.com")
         self.assertIsNotNone(res)
         self.assertEqual(called["impersonate"], "chrome")
+        self.assertTrue(called["stream"])
         self.assertEqual(res["title"], "CF Ok")
         self.assertEqual(res["server"], "cloudflare")
+
+    def test_cffi_streams_bounded_and_skips_binary_body(self):
+        chunks_pulled = [0]
+        closed = [False]
+
+        class _BigStreamResp:
+            status_code = 200
+            url = "https://example.com/big"
+            headers = {"Content-Type": "text/html", "Content-Length": str(10 * 1024 * 1024)}
+
+            def iter_content(self, chunk_size=16384):
+                yield b"<title>Streamed</title>" + b"A" * (64 * 1024)
+                chunks_pulled[0] += 1
+                for _ in range(100):
+                    chunks_pulled[0] += 1
+                    yield b"B" * (64 * 1024)
+
+            def close(self):
+                closed[0] = True
+
+        class _FakeStreamCFFI:
+            @staticmethod
+            def request(**kwargs):
+                return _BigStreamResp()
+
+        with patch.object(sw_probe, "_cffi_requests", _FakeStreamCFFI):
+            res = sw_probe.probe_target("https://example.com/big")
+        self.assertEqual(res["title"], "Streamed")
+        self.assertTrue(closed[0])
+        # Should stop right after hitting MAX_BODY_BYTES (256KB = ~4 chunks of 64KB), not pull all 100 chunks.
+        self.assertLessEqual(chunks_pulled[0], 6)
+
+        bin_pulled = [0]
+
+        class _BinaryResp:
+            status_code = 200
+            url = "https://example.com/video.mp4"
+            headers = {"Content-Type": "video/mp4", "Content-Length": "99999999"}
+
+            def iter_content(self, chunk_size=16384):
+                bin_pulled[0] += 1
+                yield b"\x00\x01\x02"
+
+            def close(self):
+                pass
+
+        class _FakeBinCFFI:
+            @staticmethod
+            def request(**kwargs):
+                return _BinaryResp()
+
+        with patch.object(sw_probe, "_cffi_requests", _FakeBinCFFI):
+            res_bin = sw_probe.probe_target("https://example.com/video.mp4")
+        self.assertEqual(res_bin["status"], 200)
+        self.assertEqual(res_bin["content_type"], "video/mp4")
+        self.assertEqual(res_bin["content_length"], 99999999)
+        self.assertEqual(bin_pulled[0], 0)
 
 
 if __name__ == "__main__":

@@ -180,6 +180,7 @@ type wsInboundMsg struct {
 	Payload             json.RawMessage `json:"payload"`
 	Proxies             []string        `json:"proxies"`
 	AllowDirectFallback *bool           `json:"allowDirectFallback,omitempty"`
+	BypassDomains       *[]string       `json:"bypassDomains,omitempty"`
 	ReqID               string          `json:"reqId"`
 	Status              int             `json:"status"`
 	Body                json.RawMessage `json:"body"`
@@ -370,10 +371,10 @@ func (w *Worker) logf(format string, args ...any) {
 }
 
 func (w *Worker) ApplyProxies(urls []string) {
-	w.ApplyProxyConfig(urls, nil)
+	w.ApplyProxyConfig(urls, nil, nil)
 }
 
-func (w *Worker) ApplyProxyConfig(urls []string, allowDirect *bool) {
+func (w *Worker) ApplyProxyConfig(urls []string, allowDirect *bool, bypassDomains *[]string) {
 	w.proxyMu.Lock()
 	defer w.proxyMu.Unlock()
 	if w.proxy == nil {
@@ -385,12 +386,58 @@ func (w *Worker) ApplyProxyConfig(urls []string, allowDirect *bool) {
 		if allowDirect != nil {
 			fwd.SetAllowDirectFallback(*allowDirect)
 		}
+		if bypassDomains != nil {
+			fwd.SetBypassDomains(*bypassDomains)
+		}
 		w.proxy = fwd
 		return
 	}
 	_ = w.proxy.UpdateUpstreams(urls)
 	if allowDirect != nil {
 		w.proxy.SetAllowDirectFallback(*allowDirect)
+	}
+	if bypassDomains != nil {
+		w.proxy.SetBypassDomains(*bypassDomains)
+	}
+}
+
+func (w *Worker) flushProxyTraffic() {
+	w.proxyMu.RLock()
+	fwd := w.proxy
+	w.proxyMu.RUnlock()
+	if fwd == nil {
+		return
+	}
+	w.connMu.Lock()
+	sess := w.curConn
+	w.connMu.Unlock()
+	if sess == nil || sess.isClosed() {
+		return
+	}
+	delta := fwd.DrainTrafficSnapshot(20)
+	if delta == nil {
+		return
+	}
+	sess.sendJSON(map[string]any{
+		"type":           "proxy_traffic",
+		"socks5Bytes":    delta.Socks5Bytes,
+		"directBytes":    delta.DirectBytes,
+		"socks5Conns":    delta.Socks5Conns,
+		"directConns":    delta.DirectConns,
+		"topSocks5Hosts": delta.TopSocks5Hosts,
+	})
+}
+
+func (w *Worker) trafficReportLoop() {
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-ticker.C:
+			w.flushProxyTraffic()
+		}
 	}
 }
 
@@ -416,6 +463,7 @@ func (w *Worker) proxyEnvOverrides() map[string]string {
 }
 
 func (w *Worker) Stop() {
+	w.flushProxyTraffic()
 	w.stopOnce.Do(func() {
 		close(w.stopCh)
 	})
@@ -1237,6 +1285,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		go w.watchdogLoop()
 	}
 	go w.tmpSweeperLoop()
+	go w.trafficReportLoop()
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout:  wsDialTimeout,
@@ -1308,7 +1357,7 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			switch msg.Type {
 			case "config":
-				w.ApplyProxyConfig(msg.Proxies, msg.AllowDirectFallback)
+				w.ApplyProxyConfig(msg.Proxies, msg.AllowDirectFallback, msg.BypassDomains)
 			case "exec":
 				if msg.JobID != "" {
 					go w.handleExec(sess, msg.JobID, msg.Payload)
