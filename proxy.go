@@ -462,11 +462,12 @@ type LocalProxyForwarder struct {
 	directConns  int64
 	socks5ByHost map[string]int64
 
-	httpLn    net.Listener
-	socksLn   net.Listener
-	httpSrv   *http.Server
-	httpAddr  string
-	socksAddr string
+	httpLn         net.Listener
+	socksLn        net.Listener
+	httpSrv        *http.Server
+	plainTransport *http.Transport
+	httpAddr       string
+	socksAddr      string
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -497,6 +498,20 @@ func NewLocalProxyForwarder(urls []string) (*LocalProxyForwarder, error) {
 	f.socksLn = socksLn
 	f.httpAddr = httpLn.Addr().String()
 	f.socksAddr = socksLn.Addr().String()
+	f.plainTransport = &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			h, p, derr := parseHostPort(addr, 80)
+			if derr != nil {
+				return nil, derr
+			}
+			conn, _, dialErr := f.dialViaUpstreams(ctx, h, p)
+			return conn, dialErr
+		},
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+		DisableKeepAlives:   false,
+	}
 
 	f.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(f.handleHTTP),
@@ -523,6 +538,9 @@ func (f *LocalProxyForwarder) UpdateUpstreams(urls []string) error {
 	f.mu.Lock()
 	f.upstreams = parsed
 	f.mu.Unlock()
+	if f.plainTransport != nil {
+		f.plainTransport.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -530,6 +548,9 @@ func (f *LocalProxyForwarder) SetAllowDirectFallback(allow bool) {
 	f.mu.Lock()
 	f.allowDirectFallback = allow
 	f.mu.Unlock()
+	if f.plainTransport != nil {
+		f.plainTransport.CloseIdleConnections()
+	}
 }
 
 func (f *LocalProxyForwarder) SetBypassDomains(domains []string) {
@@ -537,6 +558,9 @@ func (f *LocalProxyForwarder) SetBypassDomains(domains []string) {
 	f.mu.Lock()
 	f.bypassMatcher = matcher
 	f.mu.Unlock()
+	if f.plainTransport != nil {
+		f.plainTransport.CloseIdleConnections()
+	}
 }
 
 func (f *LocalProxyForwarder) recordTraffic(host string, usedDirect bool, conns int64, nBytes int64) {
@@ -640,6 +664,9 @@ func (f *LocalProxyForwarder) SOCKS5ProxyURL() string {
 func (f *LocalProxyForwarder) Close() {
 	f.stopOnce.Do(func() {
 		close(f.stopCh)
+		if f.plainTransport != nil {
+			f.plainTransport.CloseIdleConnections()
+		}
 		if f.httpSrv != nil {
 			_ = f.httpSrv.Close()
 		}
@@ -769,7 +796,7 @@ func (f *LocalProxyForwarder) handleHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Plain HTTP proxy request
+	// Plain HTTP proxy request (reuses pooled keep-alive transport per host)
 	targetURL := r.URL
 	if targetURL.Scheme == "" {
 		targetURL.Scheme = "http"
@@ -777,29 +804,17 @@ func (f *LocalProxyForwarder) handleHTTP(w http.ResponseWriter, r *http.Request)
 	if targetURL.Host == "" {
 		targetURL.Host = r.Host
 	}
-	var (
-		plainUsedDirect bool
-		plainHost       string
-	)
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			h, p, err := parseHostPort(addr, 80)
-			if err != nil {
-				return nil, err
-			}
-			conn, ud, derr := f.dialViaUpstreams(ctx, h, p)
-			plainUsedDirect = ud
-			plainHost = h
-			return conn, derr
-		},
-		DisableKeepAlives: true,
-	}
+	plainHost, _, _ := parseHostPort(targetURL.Host, 80)
+	f.mu.RLock()
+	plainUsedDirect := f.bypassMatcher.Match(plainHost) || (len(f.upstreams) == 0 && f.allowDirectFallback)
+	f.mu.RUnlock()
+
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
 	outReq.Header.Del("Proxy-Connection")
 	outReq.Header.Del("Proxy-Authorization")
 
-	resp, err := tr.RoundTrip(outReq)
+	resp, err := f.plainTransport.RoundTrip(outReq)
 	if err != nil {
 		http.Error(w, "upstream proxy unavailable", http.StatusBadGateway)
 		return

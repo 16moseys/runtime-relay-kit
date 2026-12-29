@@ -20,6 +20,11 @@ import time
 import urllib.parse
 import urllib.request
 
+try:
+    from curl_cffi import requests as _cffi_requests
+except ImportError:
+    _cffi_requests = None
+
 MAX_REPORT_CANDIDATES = 60
 MAX_SCAN_FILES = 350
 MAX_TEXT_BYTES = 2 * 1024 * 1024
@@ -98,8 +103,80 @@ def run_bounded(argv, timeout, cwd=None, input_text=None):
         return {"exit_code": None, "stdout": "", "stderr": str(exc)[:1000]}
 
 
-def curl_download(url, dest, timeout, max_bytes):
+def _new_harvest_session():
+    session_cls = getattr(_cffi_requests, "Session", None)
+    if session_cls is None:
+        return None
+    try:
+        return session_cls(impersonate=os.environ.get("SW_HARVEST_IMPERSONATE", "chrome"))
+    except Exception:
+        return None
+
+
+def curl_download(url, dest, timeout, max_bytes, session=None):
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if session is not None:
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+        if scheme not in {"http", "https"}:
+            return False, f"unsupported scheme: {scheme}"
+        try:
+            cookies = getattr(session, "cookies", None)
+            if cookies is not None and callable(getattr(cookies, "clear", None)):
+                cookies.clear()
+            resp = session.get(
+                url,
+                timeout=timeout,
+                allow_redirects=True,
+                verify=False,
+                stream=True,
+            )
+            try:
+                if int(resp.status_code) >= 400:
+                    return False, f"HTTP {resp.status_code}"
+                cl = str(resp.headers.get("content-length") or resp.headers.get("Content-Length") or "").strip()
+                if cl.isdigit() and int(cl) > max_bytes:
+                    return False, f"content-length {cl} exceeds max_bytes {max_bytes}"
+                written = 0
+                iter_fn = getattr(resp, "iter_content", None)
+                with open(dest, "wb") as f:
+                    if callable(iter_fn):
+                        for chunk in iter_fn(chunk_size=32768):
+                            if not chunk:
+                                continue
+                            written += len(chunk)
+                            if written > max_bytes:
+                                f.close()
+                                try:
+                                    dest.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                return False, f"body exceeds max_bytes {max_bytes}"
+                            f.write(chunk)
+                    else:
+                        body = getattr(resp, "content", None) or b""
+                        if len(body) > max_bytes:
+                            f.close()
+                            try:
+                                dest.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            return False, f"body exceeds max_bytes {max_bytes}"
+                        f.write(body)
+                return dest.is_file(), ""
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+        except Exception as exc:
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False, str(exc)[:300]
+
     result = run_bounded([
         "curl", "-fsSL", "--proto", "=http,https", "--max-time", str(timeout),
         "--max-filesize", str(max_bytes), "-o", str(dest), "--", url,
@@ -248,58 +325,67 @@ def harvest(args):
 
     def budget(cap):
         return max(1, min(cap, int(deadline - time.monotonic())))
-    root_path = out / "root.html"
-    ok, error = curl_download(args.url, root_path, budget(45), 4 * 1024 * 1024)
-    if not ok:
-        summary["ok"] = False
-        summary["errors"].append("root fetch failed: " + error[:300])
-        return summary
 
-    parser = AssetHTMLParser()
-    parser.feed(root_path.read_text(encoding="utf-8", errors="ignore"))
-    script_urls = []
-    for raw in parser.urls:
-        url = urllib.parse.urljoin(args.url, raw)
-        if urllib.parse.urlsplit(url).scheme in {"http", "https"} and url not in script_urls:
-            script_urls.append(url)
-        if len(script_urls) >= args.max_js:
-            break
-    for index, snippet in enumerate(parser.inline[:10]):
-        (js_dir / f"inline-{index:02d}.js").write_text(snippet, encoding="utf-8")
+    session = _new_harvest_session()
+    try:
+        root_path = out / "root.html"
+        ok, error = curl_download(args.url, root_path, budget(45), 4 * 1024 * 1024, session=session)
+        if not ok:
+            summary["ok"] = False
+            summary["errors"].append("root fetch failed: " + error[:300])
+            return summary
 
-    downloaded = []
-    for url in script_urls:
-        if time.monotonic() >= deadline:
-            summary["errors"].append("harvest deadline reached during JS downloads")
-            break
-        dest = js_dir / safe_name(url)
-        ok, error = curl_download(url, dest, budget(45), 12 * 1024 * 1024)
-        if ok:
-            downloaded.append((url, dest))
-        else:
-            summary["errors"].append(f"JS fetch failed {url[:180]}: {error[:160]}")
-    summary["js_downloaded"] = len(downloaded)
+        parser = AssetHTMLParser()
+        parser.feed(root_path.read_text(encoding="utf-8", errors="ignore"))
+        script_urls = []
+        for raw in parser.urls:
+            url = urllib.parse.urljoin(args.url, raw)
+            if urllib.parse.urlsplit(url).scheme in {"http", "https"} and url not in script_urls:
+                script_urls.append(url)
+            if len(script_urls) >= args.max_js:
+                break
+        for index, snippet in enumerate(parser.inline[:10]):
+            (js_dir / f"inline-{index:02d}.js").write_text(snippet, encoding="utf-8")
 
-    map_count = 0
-    for js_url, js_path in downloaded:
-        if map_count >= args.max_maps or time.monotonic() >= deadline:
-            break
-        try:
-            text = js_path.read_text(encoding="utf-8", errors="ignore")[-8192:]
-        except OSError:
-            continue
-        for map_url in source_map_urls(js_url, text):
-            map_path = map_dir / safe_name(map_url, ".map")
-            ok, _ = curl_download(map_url, map_path, budget(45), 20 * 1024 * 1024)
-            if not ok:
+        downloaded = []
+        for url in script_urls:
+            if time.monotonic() >= deadline:
+                summary["errors"].append("harvest deadline reached during JS downloads")
+                break
+            dest = js_dir / safe_name(url)
+            ok, error = curl_download(url, dest, budget(45), 12 * 1024 * 1024, session=session)
+            if ok:
+                downloaded.append((url, dest))
+            else:
+                summary["errors"].append(f"JS fetch failed {url[:180]}: {error[:160]}")
+        summary["js_downloaded"] = len(downloaded)
+
+        map_count = 0
+        for js_url, js_path in downloaded:
+            if map_count >= args.max_maps or time.monotonic() >= deadline:
+                break
+            try:
+                text = js_path.read_text(encoding="utf-8", errors="ignore")[-8192:]
+            except OSError:
                 continue
-            map_count += 1
-            source_out = src_dir / hashlib.sha256(map_url.encode("utf-8")).hexdigest()[:16]
-            result = run_bounded(["sourcemapper", "-output", str(source_out), "-url", map_url], budget(90))
-            if result["exit_code"] != 0:
-                summary["errors"].append("sourcemapper failed: " + result["stderr"][:160])
-            break
-    summary["sourcemaps_downloaded"] = map_count
+            for map_url in source_map_urls(js_url, text):
+                map_path = map_dir / safe_name(map_url, ".map")
+                ok, _ = curl_download(map_url, map_path, budget(45), 20 * 1024 * 1024, session=session)
+                if not ok:
+                    continue
+                map_count += 1
+                source_out = src_dir / hashlib.sha256(map_url.encode("utf-8")).hexdigest()[:16]
+                result = run_bounded(["sourcemapper", "-output", str(source_out), "-url", map_url], budget(90))
+                if result["exit_code"] != 0:
+                    summary["errors"].append("sourcemapper failed: " + result["stderr"][:160])
+                break
+        summary["sourcemaps_downloaded"] = map_count
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
 
     scanners = [
         ("gitleaks", ["gitleaks", "detect", "--no-git", "--source", str(out), "--report-format", "json", "--report-path", str(report_dir / "gitleaks.json"), "--exit-code", "0"]),

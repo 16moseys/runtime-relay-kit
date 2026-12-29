@@ -76,6 +76,52 @@ class HarvestHelpersTest(unittest.TestCase):
         self.assertFalse(result["valid"])
         self.assertFalse(result["billable"])
 
+    def test_curl_download_reuses_session_and_enforces_max_bytes(self):
+        clears = [0]
+
+        class _FakeCookies:
+            def clear(self):
+                clears[0] += 1
+
+        class _FakeResp:
+            def __init__(self, status, chunks, cl=None):
+                self.status_code = status
+                self._chunks = chunks
+                self.headers = {"Content-Length": str(cl)} if cl is not None else {}
+
+            def iter_content(self, chunk_size=32768):
+                for c in self._chunks:
+                    yield c
+
+            def close(self):
+                pass
+
+        class _FakeSession:
+            def __init__(self):
+                self.cookies = _FakeCookies()
+                self.urls = []
+
+            def get(self, url, **kwargs):
+                self.urls.append(url)
+                if url.endswith("/big.js"):
+                    return _FakeResp(200, [b"A" * 60, b"B" * 60])
+                return _FakeResp(200, [b"console.log(1);"])
+
+        sess = _FakeSession()
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dest = Path(tmp) / "ok.js"
+            ok, err = harvest.curl_download("https://example.com/ok.js", ok_dest, 10, 100, session=sess)
+            self.assertTrue(ok, err)
+            self.assertEqual(ok_dest.read_bytes(), b"console.log(1);")
+
+            big_dest = Path(tmp) / "big.js"
+            ok2, err2 = harvest.curl_download("https://example.com/big.js", big_dest, 10, 100, session=sess)
+            self.assertFalse(ok2)
+            self.assertIn("exceeds max_bytes", err2)
+            self.assertFalse(big_dest.exists())
+            self.assertEqual(clears[0], 2)
+            self.assertEqual(len(sess.urls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

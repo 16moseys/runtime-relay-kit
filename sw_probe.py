@@ -16,6 +16,7 @@ import os
 import re
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -44,6 +45,45 @@ _BINARY_CT_EXACT = frozenset({
     "application/java-archive",
     "application/vnd.android.package-archive",
 })
+
+_thread_local = threading.local()
+_sessions_lock = threading.Lock()
+_active_sessions: list = []
+
+
+def _get_thread_session(impersonate: str):
+    session_cls = getattr(_cffi_requests, "Session", None)
+    if session_cls is None:
+        return None
+    sess = getattr(_thread_local, "session", None)
+    sess_imp = getattr(_thread_local, "impersonate", None)
+    if sess is not None and sess_imp == impersonate:
+        return sess
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    sess = session_cls(impersonate=impersonate)
+    _thread_local.session = sess
+    _thread_local.impersonate = impersonate
+    with _sessions_lock:
+        _active_sessions.append(sess)
+    return sess
+
+
+def close_sessions() -> None:
+    with _sessions_lock:
+        sessions = list(_active_sessions)
+        _active_sessions.clear()
+    for sess in sessions:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    if hasattr(_thread_local, "session"):
+        _thread_local.session = None
+        _thread_local.impersonate = None
 
 
 def is_binary_content_type(content_type: str) -> bool:
@@ -129,16 +169,31 @@ def _fetch_once(
 ) -> dict:
     t0 = time.monotonic()
     if _cffi_requests is not None:
-        resp = _cffi_requests.request(
-            method=method,
-            url=url,
-            headers=headers or None,
-            timeout=timeout,
-            allow_redirects=follow_redirects,
-            impersonate=impersonate,
-            verify=verify_tls,
-            stream=True,
-        )
+        sess = _get_thread_session(impersonate)
+        if sess is not None:
+            cookies = getattr(sess, "cookies", None)
+            if cookies is not None and callable(getattr(cookies, "clear", None)):
+                cookies.clear()
+            resp = sess.request(
+                method=method,
+                url=url,
+                headers=headers or None,
+                timeout=timeout,
+                allow_redirects=follow_redirects,
+                verify=verify_tls,
+                stream=True,
+            )
+        else:
+            resp = _cffi_requests.request(
+                method=method,
+                url=url,
+                headers=headers or None,
+                timeout=timeout,
+                allow_redirects=follow_redirects,
+                impersonate=impersonate,
+                verify=verify_tls,
+                stream=True,
+            )
         try:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             content_type = hdrs.get("content-type", "").split(";")[0].strip()
@@ -345,21 +400,24 @@ def main(argv: list[str] | None = None) -> int:
             path_suffix=args.path,
         )
 
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futures = [pool.submit(_run, t) for t in targets]
-        for fut in as_completed(futures):
-            res = fut.result()
-            if not res:
-                continue
-            code = res["status"]
-            if match_codes and code not in match_codes:
-                continue
-            if filter_codes and code in filter_codes:
-                continue
-            if args.json:
-                print(json.dumps(res, ensure_ascii=False), flush=True)
-            else:
-                print(format_line(res), flush=True)
+    try:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = [pool.submit(_run, t) for t in targets]
+            for fut in as_completed(futures):
+                res = fut.result()
+                if not res:
+                    continue
+                code = res["status"]
+                if match_codes and code not in match_codes:
+                    continue
+                if filter_codes and code in filter_codes:
+                    continue
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False), flush=True)
+                else:
+                    print(format_line(res), flush=True)
+    finally:
+        close_sessions()
     return 0
 
 

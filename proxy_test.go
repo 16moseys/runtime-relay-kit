@@ -132,7 +132,9 @@ func TestLocalProxyForwarderRotationFailoverAndFailClosed(t *testing.T) {
 	cli := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
 
 	for i := 0; i < 6; i++ {
-		resp, err := cli.Get(target.URL)
+		req, _ := http.NewRequest(http.MethodGet, target.URL, nil)
+		req.Header.Set("Connection", "close")
+		resp, err := cli.Do(req)
 		if err != nil {
 			t.Fatalf("req %d failed: %v", i, err)
 		}
@@ -410,8 +412,15 @@ func TestProxyBypassAndTrafficStats(t *testing.T) {
 	if string(body) != "hello-bypass-world" {
 		t.Fatalf("unexpected body: %q", string(body))
 	}
+	// Second request to same host must reuse pooled keep-alive plainTransport connection (still 1 dial).
+	respReuse, err := client.Get("http://raw.githubusercontent.com/test2")
+	if err != nil {
+		t.Fatalf("second bypassed host request failed: %v", err)
+	}
+	_, _ = io.ReadAll(respReuse.Body)
+	_ = respReuse.Body.Close()
 	if directCalled.Load() != 1 {
-		t.Fatalf("expected directDialFn called once, got %d", directCalled.Load())
+		t.Fatalf("expected directDialFn called once (keep-alive pooled), got %d", directCalled.Load())
 	}
 
 	// Non-bypassed domain must fail closed (502) because SOCKS5 is dead and allowDirectFallback=false.
@@ -423,12 +432,12 @@ func TestProxyBypassAndTrafficStats(t *testing.T) {
 		}
 	}
 
-	// Verify traffic snapshot captured the direct request and resets on drain.
+	// Verify traffic snapshot captured both direct requests and resets on drain.
 	delta := fwd.DrainTrafficSnapshot(10)
 	if delta == nil {
 		t.Fatal("expected non-nil traffic delta")
 	}
-	if delta.DirectConns != 1 || delta.DirectBytes < int64(len("hello-bypass-world")) {
+	if delta.DirectConns != 2 || delta.DirectBytes < int64(2*len("hello-bypass-world")) {
 		t.Fatalf("unexpected direct traffic delta: %+v", delta)
 	}
 	if fwd.DrainTrafficSnapshot(10) != nil {

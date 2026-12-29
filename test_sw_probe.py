@@ -168,6 +168,54 @@ class TestSwProbe(unittest.TestCase):
         self.assertEqual(res_bin["content_length"], 99999999)
         self.assertEqual(bin_pulled[0], 0)
 
+    def test_cffi_reuses_thread_local_session_and_clears_cookies(self):
+        created = []
+        cookie_clears = [0]
+
+        class _FakeCookies:
+            def clear(self):
+                cookie_clears[0] += 1
+
+        class _FakeSession:
+            def __init__(self, impersonate="chrome"):
+                self.impersonate = impersonate
+                self.cookies = _FakeCookies()
+                self.closed = False
+                self.calls = 0
+                created.append(self)
+
+            def request(self, **kwargs):
+                self.calls += 1
+
+                class _R:
+                    status_code = 200
+                    url = kwargs["url"]
+                    headers = {"Content-Type": "text/html"}
+                    content = b"<title>Pooled</title>"
+
+                    def close(self):
+                        pass
+
+                return _R()
+
+            def close(self):
+                self.closed = True
+
+        class _FakeCFFIWithSession:
+            Session = _FakeSession
+
+        sw_probe.close_sessions()
+        with patch.object(sw_probe, "_cffi_requests", _FakeCFFIWithSession):
+            r1 = sw_probe.probe_target("https://example.com/a")
+            r2 = sw_probe.probe_target("https://example.com/b")
+            self.assertEqual(r1["title"], "Pooled")
+            self.assertEqual(r2["title"], "Pooled")
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0].calls, 2)
+            self.assertEqual(cookie_clears[0], 2)
+            sw_probe.close_sessions()
+            self.assertTrue(created[0].closed)
+
 
 if __name__ == "__main__":
     unittest.main()
