@@ -560,23 +560,11 @@ def _probe_anthropic(key: str, model: str, timeout: int, ua: dict, res: dict):
 
 
 def _probe_gemini(key: str, model: str, timeout: int, ua: dict, res: dict):
-    qs = urllib.parse.urlencode({"key": key})
-    probe_model = model or "gemini-2.0-flash"
+    headers = {**ua, "x-goog-api-key": key}
+    probe_model = model or "gemini-4-neon"
     payload = {"contents": [{"parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 1}}
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{probe_model}:generateContent?{qs}"
-    code, data, _ = http_json(url, ua, method="POST", payload=payload, timeout=timeout)
-
-    if code == 404 and not model:
-        mcode, mdata, _ = http_json(f"https://generativelanguage.googleapis.com/v1beta/models?{qs}", ua, timeout=timeout)
-        if mcode == 200 and isinstance(mdata, dict) and isinstance(mdata.get("models"), list):
-            for item in mdata["models"]:
-                methods = item.get("supportedGenerationMethods") or []
-                name = str(item.get("name", ""))
-                if "generateContent" in methods and "gemini" in name.lower():
-                    probe_model = name.removeprefix("models/")
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{probe_model}:generateContent?{qs}"
-                    code, data, _ = http_json(url, ua, method="POST", payload=payload, timeout=timeout)
-                    break
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{probe_model}:generateContent"
+    code, data, _ = http_json(url, headers, method="POST", payload=payload, timeout=timeout)
 
     res["status_code"] = code
     res["probe_model"] = probe_model

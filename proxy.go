@@ -684,6 +684,9 @@ func (f *LocalProxyForwarder) Close() {
 // and falling back to direct when allowDirectFallback is enabled.
 // Returns (conn, usedDirect, err).
 func (f *LocalProxyForwarder) dialViaUpstreams(ctx context.Context, destHost string, destPort int) (net.Conn, bool, error) {
+	if IsSanctionedHost(destHost) {
+		return nil, false, errors.New("blocked: sanctioned jurisdiction domain")
+	}
 	f.mu.RLock()
 	list := f.upstreams
 	allowDirect := f.allowDirectFallback
@@ -774,6 +777,10 @@ func (f *LocalProxyForwarder) handleHTTP(w http.ResponseWriter, r *http.Request)
 			http.Error(w, "bad target host", http.StatusBadRequest)
 			return
 		}
+		if IsSanctionedHost(host) {
+			http.Error(w, "blocked: sanctioned jurisdiction domain", http.StatusForbidden)
+			return
+		}
 		upConn, usedDirect, err := f.dialViaUpstreams(r.Context(), host, port)
 		if err != nil {
 			http.Error(w, "upstream proxy unavailable", http.StatusBadGateway)
@@ -805,6 +812,10 @@ func (f *LocalProxyForwarder) handleHTTP(w http.ResponseWriter, r *http.Request)
 		targetURL.Host = r.Host
 	}
 	plainHost, _, _ := parseHostPort(targetURL.Host, 80)
+	if IsSanctionedHost(plainHost) {
+		http.Error(w, "blocked: sanctioned jurisdiction domain", http.StatusForbidden)
+		return
+	}
 	f.mu.RLock()
 	plainUsedDirect := f.bypassMatcher.Match(plainHost) || (len(f.upstreams) == 0 && f.allowDirectFallback)
 	f.mu.RUnlock()
@@ -907,6 +918,10 @@ func (f *LocalProxyForwarder) handleSOCKS5Conn(client net.Conn) {
 		return
 	}
 	destPort := int(binary.BigEndian.Uint16(portBuf[:]))
+	if IsSanctionedHost(destHost) {
+		_, _ = client.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	upConn, usedDirect, err := f.dialViaUpstreams(ctx, destHost, destPort)
