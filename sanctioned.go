@@ -7,9 +7,9 @@ import (
 )
 
 // defaultSanctionedTLDs contains ccTLDs (ASCII, Punycode IDN, and Unicode IDN)
-// for sanctioned jurisdictions (25 countries + historical .su; preserves .hk, .mo, .ua):
+// for sanctioned jurisdictions (23 countries + historical .su; preserves .hk, .mo, .ua, .so, .ly):
 //   - Comprehensive + RU/BY/CN: IR, KP, CU, SY, RU (+ .su), BY, CN
-//   - Extended OFAC country programs: VE, MM, AF, ZW, SD, SS, YE, LY, SO, IQ, LB, NI, CD, CF, ML, ET, HT, ER
+//   - Extended OFAC country programs: VE, MM, AF, ZW, SD, SS, YE, IQ, LB, NI, CD, CF, ML, ET, HT, ER
 var defaultSanctionedTLDs = map[string]bool{
 	"ir": true, "xn--mgba3a4f16a": true, "ایران": true,
 	"kp": true,
@@ -22,7 +22,7 @@ var defaultSanctionedTLDs = map[string]bool{
 	"sd": true, "xn--mgbpl2fh": true, "سودان": true,
 	"ss": true,
 	"ye": true, "xn--mgb2ddes": true, "اليمن": true,
-	"ly": true, "so": true, "iq": true, "lb": true, "ni": true,
+	"iq": true, "lb": true, "ni": true,
 	"cd": true, "cf": true, "ml": true, "et": true, "ht": true, "er": true,
 }
 

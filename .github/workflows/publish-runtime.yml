@@ -9,6 +9,7 @@ on:
       - "go.sum"
       - "sw_verify_cred.py"
       - "sw_harvest_secrets.py"
+      - "sw_code_search.py"
       - "Dockerfile.*"
       - ".github/workflows/publish-runtime.yml"
   workflow_dispatch:

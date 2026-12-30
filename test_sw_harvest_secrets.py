@@ -1,3 +1,4 @@
+import argparse
 import json
 from pathlib import Path
 import tempfile
@@ -5,6 +6,32 @@ import unittest
 from unittest import mock
 
 import sw_harvest_secrets as harvest
+
+
+def _service_account(project="demo-gcp-proj", email="bot@demo-gcp-proj.iam.gserviceaccount.com", padding=""):
+    sa = {
+        "type": "service_account",
+        "project_id": project,
+        "private_key_id": "abc123def456",
+        "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----\n",
+        "client_email": email,
+        "client_id": "123456789012345678901",
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+    }
+    if padding:
+        sa["padding"] = padding
+    return sa
+
+
+def _external_account():
+    return {
+        "type": "external_account",
+        "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "token_url": "https://sts.googleapis.com/v1/token",
+        "credential_source": {"file": "/var/run/secrets/token"},
+    }
 
 
 class HarvestHelpersTest(unittest.TestCase):
@@ -161,6 +188,145 @@ class HarvestHelpersTest(unittest.TestCase):
                     os.environ.pop("INTENT_DIR", None)
                 else:
                     os.environ["INTENT_DIR"] = old_intent
+
+    def test_extract_gcp_service_account_json_variants(self):
+        sa = _service_account()
+        variants = {
+            "compact": json.dumps(sa),
+            "pretty": json.dumps(sa, indent=2),
+            "escaped": "const cfg = " + json.dumps(json.dumps(sa)) + ";",
+            "single_quoted": "const cfg = '" + json.dumps(sa).replace("'", "\\'") + "';",
+            "multiline_template": "const cfg = `" + json.dumps(sa, indent=2) + "`;",
+            "double_escaped": "const cfg = " + json.dumps(json.dumps(json.dumps(sa))) + ";",
+        }
+        for name, content in variants.items():
+            with self.subTest(variant=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "credential.txt").write_text(content)
+                found = harvest.extract_credentials(root)
+                self.assertEqual(len(found), 1)
+                credential = next(iter(found))
+                parsed = json.loads(credential)
+                self.assertEqual(parsed["type"], "service_account")
+                self.assertEqual(parsed["project_id"], "demo-gcp-proj")
+                self.assertEqual(parsed["client_email"], "bot@demo-gcp-proj.iam.gserviceaccount.com")
+                self.assertIn("BEGIN PRIVATE KEY", parsed["private_key"])
+                self.assertEqual(credential, json.dumps(parsed, ensure_ascii=False, separators=(",", ":")))
+
+    def test_extract_gcp_json_requires_complete_fields_and_keeps_external_account_as_evidence(self):
+        incomplete = _service_account()
+        del incomplete["client_email"]
+        ext = _external_account()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.js").write_text(json.dumps(incomplete) + "\n" + json.dumps(ext))
+            found = harvest.extract_credentials(root)
+        self.assertEqual(list(found), [json.dumps(ext, ensure_ascii=False, separators=(",", ":"))])
+        self.assertEqual(harvest._gcp_json_kind(list(found)[0]), "external_account")
+        self.assertFalse(harvest._is_verifiable_credential(list(found)[0]))
+
+    def test_extract_gcp_tokens_and_verification_candidates(self):
+        sa = _service_account()
+        sa_cred = json.dumps(sa, ensure_ascii=False, separators=(",", ":"))
+        ext_cred = json.dumps(_external_account(), ensure_ascii=False, separators=(",", ":"))
+        ya29 = "ya29.a0AfH6SMBExampleTokenValue1234567890-_"
+        aq = "AQ.Ab8RN6ExampleVertexExpressKey1234567890"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tokens.js").write_text(f'const a="{ya29}"; const b="{aq}"; const c="sk-proj-abcdefghijklmnopqrstuvwxyz123456";')
+            (root / "sa.json").write_text(json.dumps(sa, indent=2))
+            found = harvest.extract_credentials(root)
+        self.assertIn(ya29, found)
+        self.assertIn(aq, found)
+        self.assertIn(sa_cred, found)
+        ordered = harvest._prioritized_candidates([
+            ("sk-proj-abcdefghijklmnopqrstuvwxyz123456", "tokens.js"),
+            (ext_cred, "ext.json"),
+            (ya29, "tokens.js"),
+            (sa_cred, "sa.json"),
+            (aq, "tokens.js"),
+        ])
+        self.assertEqual([c for c, _ in ordered[:4]], [ya29, sa_cred, aq, ext_cred])
+        indices, items = harvest._verification_candidates(ordered, 4, "https://example.com/page")
+        self.assertEqual([ordered[i][0] for i in indices], [ya29, sa_cred, aq, "sk-proj-abcdefghijklmnopqrstuvwxyz123456"])
+        self.assertEqual(items[1]["credential"], sa_cred)
+        self.assertNotIn(ext_cred, [item["credential"] for item in items])
+
+    def test_gcp_candidate_cap_preserves_full_service_account_above_generic_limit(self):
+        sa = _service_account(padding="P" * 6000)
+        canonical = json.dumps(sa, ensure_ascii=False, separators=(",", ":"))
+        self.assertGreater(len(canonical), 4096)
+        self.assertLessEqual(len(canonical), harvest.MAX_GCP_CREDENTIAL_CHARS)
+        oversized = _service_account(padding="Q" * (harvest.MAX_GCP_CREDENTIAL_CHARS + 1000))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sa.json").write_text(json.dumps(sa, indent=2))
+            (root / "too-big.json").write_text(json.dumps(oversized))
+            (root / "gitleaks.json").write_text(json.dumps([
+                {"Secret": json.dumps(sa, indent=2), "RuleID": "gcp-service-account"},
+                {"Secret": "generic-" + "x" * 5000, "RuleID": "generic-api-key"},
+            ]))
+            found = harvest.extract_credentials(root)
+            scanned = harvest.parse_scanner_credentials(root)
+        self.assertEqual(list(found), [canonical])
+        self.assertEqual(list(scanned), [canonical])
+        self.assertEqual(harvest._credential_cap(canonical), harvest.MAX_GCP_CREDENTIAL_CHARS)
+        self.assertEqual(harvest._credential_cap("sk-proj-" + "x" * 5000), 4096)
+        self.assertEqual(harvest._credential_cap("generic-" + "x" * 5000), 4096)
+
+    def test_prioritization_keeps_gcp_within_report_limit(self):
+        sa = _service_account()
+        sa_cred = json.dumps(sa, ensure_ascii=False, separators=(",", ":"))
+        generic = [(f"gsk_{i:024d}", f"f{i}.js") for i in range(harvest.MAX_REPORT_CANDIDATES + 5)]
+        ordered = harvest._prioritized_candidates(generic + [(sa_cred, "sa.json")])
+        sliced = ordered[:harvest.MAX_REPORT_CANDIDATES]
+        self.assertEqual(sliced[0][0], sa_cred)
+        self.assertEqual(len(sliced), harvest.MAX_REPORT_CANDIDATES)
+
+    def test_harvest_keeps_full_sa_and_verifies_gcp_without_wif(self):
+        sa = _service_account(padding="P" * 6000)
+        canonical = json.dumps(sa, ensure_ascii=False, separators=(",", ":"))
+        ext = json.dumps(_external_account(), ensure_ascii=False, separators=(",", ":"))
+        ya29 = "ya29.a0AfH6SMBExampleTokenValue1234567890-_"
+        aq = "AQ.Ab8RN6ExampleVertexExpressKey1234567890"
+        page_html = f"<script>window.cfg={json.dumps(sa)};window.ext={json.dumps(ext)};window.t='{ya29}';window.k='{aq}';</script>"
+
+        def fake_download(url, dest, timeout, max_bytes, session=None):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(page_html, encoding="utf-8")
+            return True, ""
+
+        captured_batches = []
+
+        def fake_batch(items, timeout=90):
+            captured_batches.append(items)
+            return [{"provider": "vertex-ai", "valid": True, "billable": True} for _ in items]
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", {"SW_VERIFY_URL": "http://verify.local"}):
+            args = argparse.Namespace(
+                url="https://example.com/page",
+                out=tmp,
+                max_js=10,
+                max_maps=0,
+                timeout=300,
+                verify=True,
+                verify_limit=10,
+            )
+            with mock.patch.object(harvest, "_new_harvest_session", return_value=None), \
+                 mock.patch.object(harvest, "curl_download", side_effect=fake_download), \
+                 mock.patch.object(harvest, "run_bounded", return_value={"exit_code": 0, "stdout": "", "stderr": ""}), \
+                 mock.patch.object(harvest, "verify_credentials_batch", side_effect=fake_batch):
+                summary = harvest.harvest(args)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(len(captured_batches), 1)
+        batch_credentials = [item["credential"] for item in captured_batches[0]]
+        self.assertIn(canonical, batch_credentials)
+        self.assertIn(ya29, batch_credentials)
+        self.assertIn(aq, batch_credentials)
+        self.assertNotIn(ext, batch_credentials)
+        self.assertIn(canonical, [item["credential"] for item in summary["candidates"]])
+        self.assertIn(ext, [item["credential"] for item in summary["candidates"]])
+        self.assertEqual(summary["verification_attempts"], 3)
 
 
 if __name__ == "__main__":

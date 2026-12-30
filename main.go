@@ -240,6 +240,10 @@ type wsInboundMsg struct {
 	Headers             map[string]string `json:"headers,omitempty"`
 	Body                json.RawMessage   `json:"body"`
 	BodyBase64          string            `json:"bodyBase64,omitempty"`
+	State               string            `json:"state,omitempty"`
+	RequiresAuth        bool              `json:"requiresAuth,omitempty"`
+	ETag                string            `json:"etag,omitempty"`
+	Error               string            `json:"error,omitempty"`
 }
 
 type wsOutboundItem struct {
@@ -1559,6 +1563,18 @@ func (w *Worker) Run(ctx context.Context) error {
 			case "github_api_result":
 				if w.githubAPIProxy != nil && msg.ReqID != "" {
 					w.githubAPIProxy.Resolve(msg.ReqID, msg.Status, msg.Headers, msg.BodyBase64)
+				}
+			case "github_api_cache_get_result":
+				if w.githubAPIProxy != nil && msg.ReqID != "" {
+					w.githubAPIProxy.ResolveCacheGet(msg.ReqID, githubAPICacheGetResult{
+						State:        msg.State,
+						RequiresAuth: msg.RequiresAuth,
+						ETag:         msg.ETag,
+						Status:       msg.Status,
+						Headers:      msg.Headers,
+						BodyBase64:   msg.BodyBase64,
+						Error:        msg.Error,
+					})
 				}
 			case "shutdown":
 				w.stateMu.Lock()

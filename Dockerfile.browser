@@ -37,7 +37,8 @@ COPY curl_wrapper.sh /usr/local/bin/curl
 COPY sw_probe.py /usr/local/bin/sw-probe
 COPY sw_verify_cred.py /usr/local/bin/sw-verify-cred
 COPY sw_harvest_secrets.py /usr/local/bin/sw-harvest-secrets
-RUN chmod +x /usr/local/bin/curl /usr/local/bin/sw-probe /usr/local/bin/sw-verify-cred /usr/local/bin/sw-harvest-secrets /usr/local/bin/runtime-relay
+COPY sw_code_search.py /usr/local/bin/sw-code-search
+RUN chmod +x /usr/local/bin/curl /usr/local/bin/sw-probe /usr/local/bin/sw-verify-cred /usr/local/bin/sw-harvest-secrets /usr/local/bin/sw-code-search /usr/local/bin/runtime-relay
 
 ENV WORKER_QUIET=1
 

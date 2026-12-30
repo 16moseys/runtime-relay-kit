@@ -68,8 +68,8 @@ func TestLocalProxyForwarderBlocksSanctionedDomains(t *testing.T) {
 		t.Fatalf("socks5 reply=0x%02x, want 0x02", crep[1])
 	}
 
-	// 4. Preserve .hk / .mo / .ua
-	for _, allowed := range []string{"example.hk", "example.mo", "example.ua", "example.com"} {
+	// 4. Preserve .hk / .mo / .ua / .so / .ly
+	for _, allowed := range []string{"example.hk", "example.mo", "example.ua", "notion.so", "bit.ly", "example.com"} {
 		if IsSanctionedHost(allowed) {
 			t.Errorf("expected %q to be allowed", allowed)
 		}
