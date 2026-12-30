@@ -26,26 +26,29 @@ const (
 )
 
 var DefaultProxyBypassDomains = []string{
-	// GitHub & GHCR bulk transfer hosts (keep api.github.com on SOCKS5 to avoid 60 req/h/IP limit)
-	"github.com", "codeload.github.com", "uploads.github.com", "*.githubusercontent.com", "ghcr.io", "*.ghcr.io",
+	// GitHub & GHCR bulk transfer hosts (+ api.github.com ad-hoc fallback on GH runner's own Azure IP;
+	// curl GETs are transparently rewritten to SW_GITHUB_API_URL centralized token RPC)
+	"github.com", "api.github.com", "codeload.github.com", "uploads.github.com", "*.githubusercontent.com", "ghcr.io", "*.ghcr.io",
 	// Container registries
 	"docker.io", "*.docker.io", "*.docker.com", "quay.io", "*.quay.io", "gcr.io", "*.gcr.io", "*.pkg.dev", "mcr.microsoft.com",
 	// AI & package registries
 	"huggingface.co", "*.huggingface.co", "*.hf.co", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org",
-	// Public bulk OSINT archive & DoH sources (keep strict IP-rate-limited small APIs like crt.sh/otx/urlscan on SOCKS5)
+	// Public OSINT & DoH sources (leverage each GH runner's independent Azure IP)
+	"crt.sh", "otx.alienvault.com", "urlscan.io",
 	"web.archive.org", "*.archive.org", "index.commoncrawl.org", "*.commoncrawl.org", "dns.google", "cloudflare-dns.com",
 	// Public frontend static library CDNs
 	"cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com", "fonts.gstatic.com",
-	// Download & media subdomain prefixes
-	"downloads.*", "download.*", "dl.*", "releases.*", "media.*", "video.*", "videos.*",
+	// Download, media & static asset subdomain prefixes
+	"downloads.*", "download.*", "dl.*", "releases.*", "release.*", "file.*", "files.*", "mirror.*", "mirrors.*", "archive.*",
+	"media.*", "media-*.*", "video.*", "videos.*",
+	"cdn.*", "cdn-*.*", "cdn?.*", "static.*", "static-*.*", "assets.*", "asset.*", "img.*", "images.*", "image.*", "fonts.*", "font.*",
+	// Public CDN & object storage suffixes
+	"*.cloudfront.net", "*.fastly.net", "*.akamaized.net", "*.akamaihd.net", "*.edgecastcdn.net", "*.azureedge.net",
+	"*.blob.core.windows.net", "*.s3.amazonaws.com", "*.s3-*.amazonaws.com", "*.digitaloceanspaces.com", "*.backblazeb2.com",
+	"*.r2.cloudflarestorage.com", "*.storage.googleapis.com", "storage.googleapis.com", "firestore.googleapis.com",
 }
 
-var hardBypassExcludedHosts = map[string]struct{}{
-	"api.github.com":     {},
-	"crt.sh":             {},
-	"otx.alienvault.com": {},
-	"urlscan.io":         {},
-}
+var hardBypassExcludedHosts = map[string]struct{}{}
 
 func normalizeDomainPatterns(patterns []string) []string {
 	seen := make(map[string]struct{}, len(patterns))
@@ -475,7 +478,7 @@ type LocalProxyForwarder struct {
 
 func NewLocalProxyForwarder(urls []string) (*LocalProxyForwarder, error) {
 	f := &LocalProxyForwarder{
-		allowDirectFallback: true,
+		allowDirectFallback: false,
 		bypassMatcher:       newBypassMatcher(DefaultProxyBypassDomains),
 		directDialFn:        dialDirectSafe,
 		socks5ByHost:        make(map[string]int64),

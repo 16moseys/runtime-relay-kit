@@ -730,7 +730,7 @@ def _call_remote_verifier(
     payload: dict,
     timeout: int = 60,
 ) -> dict | None:
-    """Call local loopback SW_VERIFY_URL -> Reverse-WS -> modal-hub -> cred-verifier (bypassing HTTP_PROXY)."""
+    """Call local loopback SW_VERIFY_URL -> Reverse-WS -> worker-hub -> cred-verifier (bypassing HTTP_PROXY)."""
     url = verify_url.rstrip("/") + path
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(

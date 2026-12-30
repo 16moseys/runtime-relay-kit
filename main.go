@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -234,9 +235,11 @@ type wsInboundMsg struct {
 	Proxies             []string        `json:"proxies"`
 	AllowDirectFallback *bool           `json:"allowDirectFallback,omitempty"`
 	BypassDomains       *[]string       `json:"bypassDomains,omitempty"`
-	ReqID               string          `json:"reqId"`
-	Status              int             `json:"status"`
-	Body                json.RawMessage `json:"body"`
+	ReqID               string            `json:"reqId"`
+	Status              int               `json:"status"`
+	Headers             map[string]string `json:"headers,omitempty"`
+	Body                json.RawMessage   `json:"body"`
+	BodyBase64          string            `json:"bodyBase64,omitempty"`
 }
 
 type wsOutboundItem struct {
@@ -264,9 +267,10 @@ type Worker struct {
 	connMu  sync.Mutex
 	curConn *wsSession
 
-	proxyMu     sync.RWMutex
-	proxy       *LocalProxyForwarder
-	verifyProxy *LocalVerifyProxy
+	proxyMu        sync.RWMutex
+	proxy          *LocalProxyForwarder
+	verifyProxy    *LocalVerifyProxy
+	githubAPIProxy *LocalGitHubAPIProxy
 }
 
 type wsSession struct {
@@ -414,6 +418,9 @@ func NewWorker(cfg WorkerConfig) *Worker {
 	if vp, err := NewLocalVerifyProxy(w); err == nil {
 		w.verifyProxy = vp
 	}
+	if gp, err := NewLocalGitHubAPIProxy(w); err == nil {
+		w.githubAPIProxy = gp
+	}
 	return w
 }
 
@@ -455,31 +462,141 @@ func (w *Worker) ApplyProxyConfig(urls []string, allowDirect *bool, bypassDomain
 	}
 }
 
+const (
+	httpCacheDirName             = "sw-http-cache"
+	httpCacheTTL                 = 30 * time.Minute
+	httpCacheMaxBytes            = int64(1024) << 20 // 1 GiB
+	httpCacheTargetBytes         = int64(800) << 20  // 800 MiB
+	httpCachePressureTargetBytes = int64(256) << 20  // 256 MiB under >=70% /tmp pressure
+	httpCacheMaxItemBytes        = int64(5) << 20    // 5 MiB per entry
+)
+
+func (w *Worker) httpCacheDir() string {
+	return filepath.Join(w.cfg.TmpRoot, httpCacheDirName)
+}
+
+func drainHTTPCacheStats(cacheDir string) (hits, misses, savedBytes int64) {
+	src := filepath.Join(cacheDir, ".stats.jsonl")
+	drain := filepath.Join(cacheDir, fmt.Sprintf(".stats.drain.%d.%d.jsonl", os.Getpid(), time.Now().UnixNano()))
+	if err := os.Rename(src, drain); err != nil {
+		return 0, 0, 0
+	}
+	defer os.Remove(drain)
+	f, err := os.Open(drain)
+	if err != nil {
+		return 0, 0, 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec struct {
+			H int64 `json:"h"`
+			M int64 `json:"m"`
+			B int64 `json:"b"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil {
+			if rec.H > 0 {
+				hits += rec.H
+			}
+			if rec.M > 0 {
+				misses += rec.M
+			}
+			if rec.B > 0 {
+				savedBytes += rec.B
+			}
+		}
+	}
+	return hits, misses, savedBytes
+}
+
+func pruneHTTPCacheDir(cacheDir string, ttl time.Duration, maxBytes, targetBytes int64) int {
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return 0
+	}
+	type cacheEntry struct {
+		path  string
+		size  int64
+		mtime time.Time
+	}
+	now := time.Now()
+	var kept []cacheEntry
+	var totalBytes int64
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || name == ".stats.jsonl" || strings.HasPrefix(name, ".stats.drain.") || strings.Contains(name, ".tmp.") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		full := filepath.Join(cacheDir, name)
+		if ttl > 0 && now.Sub(info.ModTime()) >= ttl {
+			if os.Remove(full) == nil {
+				removed++
+			}
+			continue
+		}
+		sz := info.Size()
+		totalBytes += sz
+		kept = append(kept, cacheEntry{path: full, size: sz, mtime: info.ModTime()})
+	}
+	if maxBytes > 0 && totalBytes > maxBytes {
+		if targetBytes <= 0 || targetBytes > maxBytes {
+			targetBytes = maxBytes
+		}
+		sort.Slice(kept, func(i, j int) bool { return kept[i].mtime.Before(kept[j].mtime) })
+		for _, item := range kept {
+			if totalBytes <= targetBytes {
+				break
+			}
+			if os.Remove(item.path) == nil {
+				totalBytes -= item.size
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
 func (w *Worker) flushProxyTraffic() {
 	w.proxyMu.RLock()
 	fwd := w.proxy
 	w.proxyMu.RUnlock()
-	if fwd == nil {
-		return
-	}
 	w.connMu.Lock()
 	sess := w.curConn
 	w.connMu.Unlock()
 	if sess == nil || sess.isClosed() {
 		return
 	}
-	delta := fwd.DrainTrafficSnapshot(20)
-	if delta == nil {
+	var delta *ProxyTrafficDelta
+	if fwd != nil {
+		delta = fwd.DrainTrafficSnapshot(20)
+	}
+	cHits, cMisses, cSaved := drainHTTPCacheStats(w.httpCacheDir())
+	if delta == nil && cHits == 0 && cMisses == 0 && cSaved == 0 {
 		return
 	}
-	sess.sendJSON(map[string]any{
-		"type":           "proxy_traffic",
-		"socks5Bytes":    delta.Socks5Bytes,
-		"directBytes":    delta.DirectBytes,
-		"socks5Conns":    delta.Socks5Conns,
-		"directConns":    delta.DirectConns,
-		"topSocks5Hosts": delta.TopSocks5Hosts,
-	})
+	msg := map[string]any{
+		"type":            "proxy_traffic",
+		"cacheHits":       cHits,
+		"cacheMisses":     cMisses,
+		"cacheSavedBytes": cSaved,
+	}
+	if delta != nil {
+		msg["socks5Bytes"] = delta.Socks5Bytes
+		msg["directBytes"] = delta.DirectBytes
+		msg["socks5Conns"] = delta.Socks5Conns
+		msg["directConns"] = delta.DirectConns
+		msg["topSocks5Hosts"] = delta.TopSocks5Hosts
+	}
+	sess.sendJSON(msg)
 }
 
 func (w *Worker) trafficReportLoop() {
@@ -536,6 +653,9 @@ func (w *Worker) Stop() {
 	}
 	if w.verifyProxy != nil {
 		w.verifyProxy.Close()
+	}
+	if w.githubAPIProxy != nil {
+		w.githubAPIProxy.Close()
 	}
 }
 
@@ -614,11 +734,12 @@ func (w *Worker) watchdogLoop() {
 }
 
 var tmpProtected = map[string]struct{}{
-	".X11-unix":  {},
-	".ICE-unix":  {},
-	".font-unix": {},
-	".XIM-unix":  {},
-	".Test-unix": {},
+	".X11-unix":      {},
+	".ICE-unix":      {},
+	".font-unix":     {},
+	".XIM-unix":      {},
+	".Test-unix":     {},
+	httpCacheDirName: {},
 }
 
 func (w *Worker) tmpUsagePct() float64 {
@@ -680,7 +801,9 @@ func (w *Worker) sweepTmpOnce() {
 		cands = append(cands, cand{path: full, mtime: info.ModTime()})
 	}
 
+	pruneHTTPCacheDir(w.httpCacheDir(), httpCacheTTL, httpCacheMaxBytes, httpCacheTargetBytes)
 	if w.tmpUsagePct() >= w.cfg.TmpHighWaterPct {
+		pruneHTTPCacheDir(w.httpCacheDir(), httpCacheTTL, httpCachePressureTargetBytes, httpCachePressureTargetBytes)
 		sort.Slice(cands, func(i, j int) bool { return cands[i].mtime.Before(cands[j].mtime) })
 		for _, c := range cands {
 			if w.tmpUsagePct() <= w.cfg.TmpLowWaterPct {
@@ -865,12 +988,12 @@ func isAllowedJobEnvKey(k string) bool {
 		}
 	}
 	u := strings.ToUpper(k)
-	if strings.HasPrefix(u, "WORKER_") || strings.HasPrefix(u, "MODAL_") || strings.HasPrefix(u, "ACTIONS_") || strings.HasPrefix(u, "LD_") {
+	if strings.HasPrefix(u, "WORKER_") || strings.HasPrefix(u, "MODAL_") || strings.HasPrefix(u, "ACTIONS_") || strings.HasPrefix(u, "LD_") || strings.HasPrefix(u, "SW_HTTP_CACHE_") {
 		return false
 	}
 	switch u {
 	case "PATH", "HOME", "WORK_DIR", "INTENT_DIR", "INPUT_DIR", "TMPDIR", "TEMP", "TMP",
-		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "GITHUB_TOKEN", "GH_TOKEN", "SW_VERIFY_URL":
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "GITHUB_TOKEN", "GH_TOKEN", "SW_VERIFY_URL", "SW_GITHUB_API_URL":
 		return false
 	}
 	return true
@@ -1126,12 +1249,20 @@ func (w *Worker) RunJob(payload JobPayload) JobResult {
 	overrides["ITEM_TIMEOUT_SEC"] = strconv.Itoa(effTimeout)
 	if intentDir != "" {
 		overrides["INTENT_DIR"] = intentDir
+		overrides["SW_HTTP_CACHE_DIR"] = w.httpCacheDir()
+		overrides["SW_HTTP_CACHE_TTL_SEC"] = strconv.Itoa(int(httpCacheTTL.Seconds()))
+		overrides["SW_HTTP_CACHE_MAX_BYTES"] = strconv.FormatInt(httpCacheMaxItemBytes, 10)
+	} else {
+		overrides["SW_HTTP_CACHE_DISABLE"] = "1"
 	}
 	for k, v := range w.proxyEnvOverrides() {
 		overrides[k] = v
 	}
 	if w.verifyProxy != nil && w.verifyProxy.URL() != "" {
 		overrides["SW_VERIFY_URL"] = w.verifyProxy.URL()
+	}
+	if w.githubAPIProxy != nil && w.githubAPIProxy.URL() != "" {
+		overrides["SW_GITHUB_API_URL"] = w.githubAPIProxy.URL()
 	}
 	args := []string{scriptPath}
 	if payload.Item != nil {
@@ -1424,6 +1555,10 @@ func (w *Worker) Run(ctx context.Context) error {
 			case "verify_cred_result":
 				if w.verifyProxy != nil && msg.ReqID != "" {
 					w.verifyProxy.Resolve(msg.ReqID, msg.Status, msg.Body)
+				}
+			case "github_api_result":
+				if w.githubAPIProxy != nil && msg.ReqID != "" {
+					w.githubAPIProxy.Resolve(msg.ReqID, msg.Status, msg.Headers, msg.BodyBase64)
 				}
 			case "shutdown":
 				w.stateMu.Lock()

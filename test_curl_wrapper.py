@@ -44,7 +44,7 @@ class CurlWrapperTests(unittest.TestCase):
         out = self.run_wrapper(["-sS", "https://example.com"])
         self.assertEqual(
             out,
-            ["--compressed", "--impersonate", "chrome154", "--max-filesize", "52428800", "-sS", "https://example.com"],
+            ["--compressed", "--impersonate", "chrome154", "--max-filesize", "10485760", "-sS", "https://example.com"],
         )
 
     def test_post_drops_upgrade_insecure_requests(self):
@@ -58,7 +58,7 @@ class CurlWrapperTests(unittest.TestCase):
                 "-H",
                 "Upgrade-Insecure-Requests:",
                 "--max-filesize",
-                "52428800",
+                "10485760",
                 "-X",
                 "POST",
                 "-d",
@@ -70,14 +70,14 @@ class CurlWrapperTests(unittest.TestCase):
     def test_post_preserves_explicit_upgrade_insecure_requests(self):
         out = self.run_wrapper(["-d", "x=1", "-H", "Upgrade-Insecure-Requests: 1", "https://example.com"])
         self.assertNotIn("Upgrade-Insecure-Requests:", out)
-        self.assertEqual(out[:5], ["--compressed", "--impersonate", "chrome154", "--max-filesize", "52428800"])
+        self.assertEqual(out[:5], ["--compressed", "--impersonate", "chrome154", "--max-filesize", "10485760"])
 
     def test_respects_explicit_compressed_impersonate_and_max_filesize(self):
         out1 = self.run_wrapper(["--no-compressed", "https://example.com"])
-        self.assertEqual(out1, ["--impersonate", "chrome154", "--max-filesize", "52428800", "--no-compressed", "https://example.com"])
+        self.assertEqual(out1, ["--impersonate", "chrome154", "--max-filesize", "10485760", "--no-compressed", "https://example.com"])
 
         out2 = self.run_wrapper(["--impersonate", "firefox135", "https://example.com"])
-        self.assertEqual(out2, ["--max-filesize", "52428800", "--impersonate", "firefox135", "https://example.com"])
+        self.assertEqual(out2, ["--max-filesize", "10485760", "--impersonate", "firefox135", "https://example.com"])
 
         out3 = self.run_wrapper(["--max-filesize", "1048576", "https://example.com"])
         self.assertEqual(out3, ["--compressed", "--impersonate", "chrome154", "--max-filesize", "1048576", "https://example.com"])
@@ -91,7 +91,7 @@ class CurlWrapperTests(unittest.TestCase):
 
     def test_custom_profile_env(self):
         out = self.run_wrapper(["https://example.com"], env_extra={"CURL_IMPERSONATE": "chrome136"})
-        self.assertEqual(out, ["--compressed", "--impersonate", "chrome136", "--max-filesize", "52428800", "https://example.com"])
+        self.assertEqual(out, ["--compressed", "--impersonate", "chrome136", "--max-filesize", "10485760", "https://example.com"])
 
     def test_curl_raw_uses_system_curl(self):
         proc = subprocess.run(
@@ -102,6 +102,31 @@ class CurlWrapperTests(unittest.TestCase):
             check=True,
         )
         self.assertIn("curl ", proc.stdout.lower())
+
+    def test_rewrites_unauthenticated_github_api_get_to_rpc(self):
+        out = self.run_wrapper(
+            ["-sS", "https://api.github.com/repos/org/repo?per_page=5"],
+            env_extra={"SW_GITHUB_API_URL": "http://127.0.0.1:41234"},
+        )
+        self.assertEqual(
+            out,
+            ["--max-filesize", "10485760", "-sS", "http://127.0.0.1:41234/repos/org/repo?per_page=5"],
+        )
+
+    def test_does_not_rewrite_github_api_with_auth_or_post(self):
+        out_auth = self.run_wrapper(
+            ["-H", "Authorization: Bearer victim", "https://api.github.com/user"],
+            env_extra={"SW_GITHUB_API_URL": "http://127.0.0.1:41234"},
+        )
+        self.assertIn("https://api.github.com/user", out_auth)
+        self.assertNotIn("http://127.0.0.1:41234/user", out_auth)
+
+        out_post = self.run_wrapper(
+            ["-X", "POST", "-d", "{}", "https://api.github.com/repos/org/repo/issues"],
+            env_extra={"SW_GITHUB_API_URL": "http://127.0.0.1:41234"},
+        )
+        self.assertIn("https://api.github.com/repos/org/repo/issues", out_post)
+        self.assertNotIn("http://127.0.0.1:41234/repos/org/repo/issues", out_post)
 
 
 if __name__ == "__main__":

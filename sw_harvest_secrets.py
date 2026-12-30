@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -28,6 +29,8 @@ except ImportError:
 MAX_REPORT_CANDIDATES = 60
 MAX_SCAN_FILES = 350
 MAX_TEXT_BYTES = 2 * 1024 * 1024
+DEFAULT_CACHE_TTL_SEC = 1800
+DEFAULT_CACHE_MAX_BYTES = 5 * 1024 * 1024
 
 CREDENTIAL_RE = re.compile(
     r"(?:sk-proj-[A-Za-z0-9_-]{20,}|sk-svcacct-[A-Za-z0-9_-]{20,}|"
@@ -113,8 +116,117 @@ def _new_harvest_session():
         return None
 
 
+def _cache_dir():
+    if os.environ.get("SW_HTTP_CACHE_DISABLE", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+    explicit = os.environ.get("SW_HTTP_CACHE_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    intent_dir = os.environ.get("INTENT_DIR", "").strip()
+    if intent_dir:
+        return Path(intent_dir) / ".sw_http_cache"
+    return None
+
+
+def _cache_ttl_sec():
+    raw = os.environ.get("SW_HTTP_CACHE_TTL_SEC", "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return float(DEFAULT_CACHE_TTL_SEC)
+
+
+def _cache_max_bytes():
+    raw = os.environ.get("SW_HTTP_CACHE_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return DEFAULT_CACHE_MAX_BYTES
+
+
+def _record_cache_stat(cache_dir, *, hit, saved_bytes=0):
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        line = (
+            f'{{"h":1,"b":{max(0, int(saved_bytes))}}}\n'
+            if hit
+            else '{"m":1}\n'
+        )
+        fd = os.open(
+            str(cache_dir / ".stats.jsonl"),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o644,
+        )
+        try:
+            os.write(fd, line.encode("ascii"))
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _shared_get_cache_path(cache_dir, url):
+    key = hashlib.sha256(f"get|{url}".encode("utf-8")).hexdigest()
+    return cache_dir / f"get_{key}.bin"
+
+
+def _try_copy_from_cache(url, dest, max_bytes):
+    cdir = _cache_dir()
+    if cdir is None:
+        return False
+    cpath = _shared_get_cache_path(cdir, url)
+    try:
+        st = cpath.stat()
+        if time.time() - st.st_mtime > _cache_ttl_sec():
+            _record_cache_stat(cdir, hit=False)
+            return False
+        if st.st_size <= 0 or st.st_size > min(max_bytes, _cache_max_bytes()):
+            _record_cache_stat(cdir, hit=False)
+            return False
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cpath, dest)
+        try:
+            os.utime(cpath, None)
+        except OSError:
+            pass
+        ok = dest.is_file()
+        if ok:
+            _record_cache_stat(cdir, hit=True, saved_bytes=st.st_size + 4096)
+        return ok
+    except OSError:
+        _record_cache_stat(cdir, hit=False)
+        return False
+
+
+def _save_to_cache(url, src):
+    cdir = _cache_dir()
+    if cdir is None:
+        return
+    try:
+        st = src.stat()
+        if st.st_size <= 0 or st.st_size > _cache_max_bytes():
+            return
+        cdir.mkdir(parents=True, exist_ok=True)
+        cpath = _shared_get_cache_path(cdir, url)
+        tmp = cdir / f"{cpath.name}.tmp.{os.getpid()}"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, cpath)
+    except OSError:
+        pass
+
+
 def curl_download(url, dest, timeout, max_bytes, session=None):
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if _try_copy_from_cache(url, dest, max_bytes):
+        return True, ""
     if session is not None:
         scheme = urllib.parse.urlsplit(url).scheme.lower()
         if scheme not in {"http", "https"}:
@@ -162,7 +274,10 @@ def curl_download(url, dest, timeout, max_bytes, session=None):
                                 pass
                             return False, f"body exceeds max_bytes {max_bytes}"
                         f.write(body)
-                return dest.is_file(), ""
+                ok = dest.is_file()
+                if ok:
+                    _save_to_cache(url, dest)
+                return ok, ""
             finally:
                 close_fn = getattr(resp, "close", None)
                 if callable(close_fn):
@@ -181,7 +296,10 @@ def curl_download(url, dest, timeout, max_bytes, session=None):
         "curl", "-fsSL", "--proto", "=http,https", "--max-time", str(timeout),
         "--max-filesize", str(max_bytes), "-o", str(dest), "--", url,
     ], timeout + 5)
-    return result["exit_code"] == 0 and dest.is_file(), result["stderr"]
+    ok = result["exit_code"] == 0 and dest.is_file()
+    if ok:
+        _save_to_cache(url, dest)
+    return ok, result["stderr"]
 
 
 def source_map_urls(js_url, text):

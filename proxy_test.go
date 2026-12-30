@@ -127,6 +127,7 @@ func TestLocalProxyForwarderRotationFailoverAndFailClosed(t *testing.T) {
 		t.Fatalf("NewLocalProxyForwarder: %v", err)
 	}
 	defer fwd.Close()
+	fwd.SetAllowDirectFallback(true)
 
 	proxyURL, _ := url.Parse(fwd.HTTPProxyURL())
 	cli := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
@@ -180,6 +181,7 @@ func TestLocalProxyForwarderDirectFallbackAndMaxAttempts(t *testing.T) {
 		t.Fatalf("NewLocalProxyForwarder: %v", err)
 	}
 	defer fwd.Close()
+	fwd.SetAllowDirectFallback(true)
 
 	// Test hook: allow dialing localhost httptest server while counting direct fallbacks.
 	fwd.mu.Lock()
@@ -331,6 +333,10 @@ func TestMatchBypassDomain(t *testing.T) {
 		"downloads.mspilot.io",
 		"videos.autopallet.bot",
 		"dl.example.org",
+		"api.github.com",
+		"crt.sh",
+		"otx.alienvault.com",
+		"urlscan.io",
 	}
 	for _, h := range shouldMatch {
 		if !matchBypassDomain(h, pats) {
@@ -338,10 +344,6 @@ func TestMatchBypassDomain(t *testing.T) {
 		}
 	}
 	shouldNotMatch := []string{
-		"api.github.com",
-		"crt.sh",
-		"otx.alienvault.com",
-		"urlscan.io",
 		"evilgithub.com",
 		"target.github.io",
 		"example.com",
@@ -355,21 +357,20 @@ func TestMatchBypassDomain(t *testing.T) {
 		}
 	}
 
-	// Verify Surge ".example.com" root+subdomain, DOMAIN-WILDCARD globs, and hard-exclude override
+	// Verify Surge ".example.com" root+subdomain and DOMAIN-WILDCARD globs
 	m := newBypassMatcher([]string{
 		".r2.dev",
 		"*.s3.*.backblazeb2.com",
 		"ftp.??.debian.org",
-		"*.github.com", // even if explicitly passed, api.github.com must stay excluded
 	})
 	for _, h := range []string{"r2.dev", "pub-123.r2.dev", "bucket.s3.us-west-004.backblazeb2.com", "ftp.us.debian.org"} {
 		if !m.Match(h) {
 			t.Errorf("expected %q to match Surge/glob rules", h)
 		}
 	}
-	for _, h := range []string{"api.github.com", "ftp.usa.debian.org", "notr2.dev"} {
+	for _, h := range []string{"ftp.usa.debian.org", "notr2.dev"} {
 		if m.Match(h) {
-			t.Errorf("expected %q NOT to match Surge/glob/hard-exclude rules", h)
+			t.Errorf("expected %q NOT to match Surge/glob rules", h)
 		}
 	}
 }
@@ -388,6 +389,7 @@ func TestProxyBypassAndTrafficStats(t *testing.T) {
 		t.Fatalf("NewLocalProxyForwarder: %v", err)
 	}
 	defer fwd.Close()
+	fwd.SetAllowDirectFallback(true)
 	fwd.SetAllowDirectFallback(false)
 
 	var directCalled atomic.Int32

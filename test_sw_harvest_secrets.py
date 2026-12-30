@@ -122,6 +122,46 @@ class HarvestHelpersTest(unittest.TestCase):
             self.assertEqual(clears[0], 2)
             self.assertEqual(len(sess.urls), 2)
 
+    def test_intent_cache_reuses_downloaded_file_across_calls(self):
+        import os
+
+        class _FakeResp:
+            status_code = 200
+            headers = {"Content-Length": "15"}
+            content = b"console.log(2);"
+
+            def close(self):
+                pass
+
+        class _FakeSession:
+            def __init__(self):
+                self.urls = []
+
+            def get(self, url, **kwargs):
+                self.urls.append(url)
+                return _FakeResp()
+
+        sess = _FakeSession()
+        with tempfile.TemporaryDirectory() as tmp:
+            intent_dir = Path(tmp) / "intent"
+            intent_dir.mkdir()
+            old_intent = os.environ.get("INTENT_DIR")
+            os.environ["INTENT_DIR"] = str(intent_dir)
+            try:
+                d1 = Path(tmp) / "a.js"
+                d2 = Path(tmp) / "b.js"
+                ok1, err1 = harvest.curl_download("https://example.com/shared.js", d1, 10, 1024, session=sess)
+                ok2, err2 = harvest.curl_download("https://example.com/shared.js", d2, 10, 1024, session=sess)
+                self.assertTrue(ok1, err1)
+                self.assertTrue(ok2, err2)
+                self.assertEqual(d2.read_bytes(), b"console.log(2);")
+                self.assertEqual(len(sess.urls), 1)
+            finally:
+                if old_intent is None:
+                    os.environ.pop("INTENT_DIR", None)
+                else:
+                    os.environ["INTENT_DIR"] = old_intent
+
 
 if __name__ == "__main__":
     unittest.main()

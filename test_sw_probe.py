@@ -216,6 +216,70 @@ class TestSwProbe(unittest.TestCase):
             sw_probe.close_sessions()
             self.assertTrue(created[0].closed)
 
+    def test_intent_cache_hits_and_skips_custom_headers(self):
+        import os
+        import tempfile
+
+        calls = [0]
+
+        class _Resp:
+            status_code = 200
+            url = "https://example.com/app.js"
+            headers = {"Content-Type": "application/javascript"}
+            content = b"console.log('cached');"
+
+            def close(self):
+                pass
+
+        class _FakeCFFI:
+            @staticmethod
+            def request(**kwargs):
+                calls[0] += 1
+                return _Resp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"INTENT_DIR": tmp}, clear=False), patch.object(
+                sw_probe, "_cffi_requests", _FakeCFFI
+            ):
+                r1 = sw_probe.probe_target("https://example.com/app.js", follow_redirects=True)
+                r2 = sw_probe.probe_target("https://example.com/app.js", follow_redirects=True)
+                self.assertEqual(calls[0], 1)
+                self.assertEqual(r1["status"], 200)
+                self.assertEqual(r2["elapsed_ms"], 0)
+                # Custom header must bypass cache
+                r3 = sw_probe.probe_target(
+                    "https://example.com/app.js",
+                    headers={"Authorization": "Bearer secret"},
+                    follow_redirects=True,
+                )
+                self.assertEqual(calls[0], 2)
+                self.assertEqual(r3["status"], 200)
+                # Stats file should have 1 miss + 1 hit
+                stats_lines = [
+                    json.loads(line)
+                    for line in open(os.path.join(tmp, ".sw_http_cache", ".stats.jsonl"), encoding="utf-8")
+                    if line.strip()
+                ]
+                self.assertEqual(sum(x.get("m", 0) for x in stats_lines), 1)
+                self.assertEqual(sum(x.get("h", 0) for x in stats_lines), 1)
+
+            # Judge clean-room disable flag must bypass cache completely
+            with patch.dict(
+                os.environ,
+                {"SW_HTTP_CACHE_DIR": os.path.join(tmp, ".sw_http_cache"), "SW_HTTP_CACHE_DISABLE": "1"},
+                clear=False,
+            ), patch.object(sw_probe, "_cffi_requests", _FakeCFFI):
+                sw_probe.probe_target("https://example.com/app.js", follow_redirects=True)
+                self.assertEqual(calls[0], 3)
+
+    def test_urllib_decompresses_gzip_body(self):
+        import gzip
+
+        payload = b"<html><title>Gzipped Title</title></html>"
+        compressed = gzip.compress(payload)
+        self.assertEqual(sw_probe._decode_urllib_body(compressed, "gzip", 1024), payload)
+        self.assertEqual(sw_probe.MAX_BODY_BYTES, 128 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

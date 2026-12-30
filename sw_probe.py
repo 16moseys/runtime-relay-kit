@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import gzip
+import hashlib
 import html
 import json
 import os
@@ -20,6 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 try:
     from curl_cffi import requests as _cffi_requests
@@ -28,7 +31,9 @@ except ImportError:
 
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 WS_RE = re.compile(r"\s+")
-MAX_BODY_BYTES = 256 * 1024
+MAX_BODY_BYTES = 128 * 1024
+DEFAULT_CACHE_TTL_SEC = 1800
+MAX_CACHE_BODY_BYTES = 128 * 1024
 _BINARY_CT_PREFIXES = ("image/", "video/", "audio/", "font/")
 _BINARY_CT_EXACT = frozenset({
     "application/octet-stream",
@@ -93,6 +98,152 @@ def is_binary_content_type(content_type: str) -> bool:
     if ct in _BINARY_CT_EXACT:
         return True
     return ct.startswith(_BINARY_CT_PREFIXES)
+
+
+def _cache_dir() -> str | None:
+    if os.environ.get("SW_HTTP_CACHE_DISABLE", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+    explicit = os.environ.get("SW_HTTP_CACHE_DIR", "").strip()
+    if explicit:
+        return explicit
+    intent_dir = os.environ.get("INTENT_DIR", "").strip()
+    if intent_dir:
+        return os.path.join(intent_dir, ".sw_http_cache")
+    return None
+
+
+def _cache_ttl_sec() -> float:
+    raw = os.environ.get("SW_HTTP_CACHE_TTL_SEC", "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return float(DEFAULT_CACHE_TTL_SEC)
+
+
+def _probe_cache_path(cache_dir: str, url: str, method: str, follow_redirects: bool) -> str:
+    key = hashlib.sha256(f"v1|{method.upper()}|{int(bool(follow_redirects))}|{url}".encode("utf-8")).hexdigest()
+    return os.path.join(cache_dir, f"probe_{key}.json")
+
+
+def _shared_get_cache_path(cache_dir: str, url: str) -> str:
+    key = hashlib.sha256(f"get|{url}".encode("utf-8")).hexdigest()
+    return os.path.join(cache_dir, f"get_{key}.bin")
+
+
+def _record_cache_stat(cache_dir: str, *, hit: bool, saved_bytes: int = 0) -> None:
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        line = (
+            f'{{"h":1,"b":{max(0, int(saved_bytes))}}}\n'
+            if hit
+            else '{"m":1}\n'
+        )
+        fd = os.open(
+            os.path.join(cache_dir, ".stats.jsonl"),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o644,
+        )
+        try:
+            os.write(fd, line.encode("ascii"))
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _read_probe_cache(url: str, method: str, headers: dict[str, str], follow_redirects: bool) -> dict | None:
+    if headers or method.upper() not in {"GET", "HEAD"}:
+        return None
+    cdir = _cache_dir()
+    if not cdir:
+        return None
+    path = _probe_cache_path(cdir, url, method, follow_redirects)
+    try:
+        st = os.stat(path)
+        if time.time() - st.st_mtime > _cache_ttl_sec():
+            _record_cache_stat(cdir, hit=False)
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        res = payload.get("result")
+        if isinstance(res, dict) and "status" in res:
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+            saved = int(res.get("content_length") or 0)
+            if saved > MAX_BODY_BYTES:
+                saved = MAX_BODY_BYTES
+            _record_cache_stat(cdir, hit=True, saved_bytes=saved + 4096)
+            cached = dict(res)
+            cached["elapsed_ms"] = 0
+            return cached
+    except Exception:
+        _record_cache_stat(cdir, hit=False)
+        return None
+    _record_cache_stat(cdir, hit=False)
+    return None
+
+
+def _write_probe_cache(
+    url: str,
+    method: str,
+    headers: dict[str, str],
+    follow_redirects: bool,
+    result: dict,
+    raw_bytes: bytes | None = None,
+    truncated: bool = False,
+) -> None:
+    if headers or method.upper() not in {"GET", "HEAD"}:
+        return
+    cdir = _cache_dir()
+    if not cdir:
+        return
+    try:
+        os.makedirs(cdir, exist_ok=True)
+        path = _probe_cache_path(cdir, url, method, follow_redirects)
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"ts": int(time.time()), "result": result}, f)
+        os.replace(tmp, path)
+
+        if (
+            method.upper() == "GET"
+            and follow_redirects
+            and raw_bytes is not None
+            and not truncated
+            and 200 <= int(result.get("status", 0)) < 300
+            and 0 < len(raw_bytes) <= MAX_CACHE_BODY_BYTES
+            and not is_binary_content_type(str(result.get("content_type", "")))
+        ):
+            gpath = _shared_get_cache_path(cdir, url)
+            gtmp = f"{gpath}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(gtmp, "wb") as f:
+                f.write(raw_bytes)
+            os.replace(gtmp, gpath)
+    except Exception:
+        pass
+
+
+def _decode_urllib_body(raw_bytes: bytes, content_encoding: str, max_bytes: int) -> bytes:
+    enc = (content_encoding or "").strip().lower()
+    if not raw_bytes or not enc:
+        return raw_bytes[:max_bytes]
+    try:
+        if "gzip" in enc:
+            return gzip.decompress(raw_bytes)[:max_bytes]
+        if "deflate" in enc:
+            try:
+                return zlib.decompress(raw_bytes)[:max_bytes]
+            except zlib.error:
+                return zlib.decompress(raw_bytes, -zlib.MAX_WBITS)[:max_bytes]
+    except Exception:
+        pass
+    return raw_bytes[:max_bytes]
 
 
 def _read_cffi_bounded(resp, max_bytes: int) -> bytes:
@@ -167,6 +318,9 @@ def _fetch_once(
     impersonate: str,
     verify_tls: bool,
 ) -> dict:
+    cached = _read_probe_cache(url, method, headers, follow_redirects)
+    if cached is not None:
+        return cached
     t0 = time.monotonic()
     if _cffi_requests is not None:
         sess = _get_thread_session(impersonate)
@@ -199,12 +353,16 @@ def _fetch_once(
             content_type = hdrs.get("content-type", "").split(";")[0].strip()
             if method.upper() == "HEAD" or is_binary_content_type(content_type):
                 raw_bytes = b""
+                truncated = False
             else:
-                raw_bytes = _read_cffi_bounded(resp, MAX_BODY_BYTES)
+                raw_bytes = _read_cffi_bounded(resp, MAX_BODY_BYTES + 1)
+                truncated = len(raw_bytes) > MAX_BODY_BYTES
+                if truncated:
+                    raw_bytes = raw_bytes[:MAX_BODY_BYTES]
             text = raw_bytes.decode("utf-8", errors="replace")
             cl_hdr = hdrs.get("content-length", "")
             content_length = int(cl_hdr) if cl_hdr.isdigit() else len(raw_bytes)
-            return {
+            result = {
                 "url": url,
                 "final_url": str(resp.url),
                 "status": int(resp.status_code),
@@ -215,6 +373,8 @@ def _fetch_once(
                 "location": hdrs.get("location", ""),
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             }
+            _write_probe_cache(url, method, headers, follow_redirects, result, raw_bytes=raw_bytes, truncated=truncated)
+            return result
         finally:
             close_fn = getattr(resp, "close", None)
             if callable(close_fn):
@@ -240,19 +400,27 @@ def _fetch_once(
     if not follow_redirects:
         handlers.append(_NoRedirect())
     opener = urllib.request.build_opener(*handlers)
-    req = urllib.request.Request(url, headers=headers, method=method)
+    req_headers = dict(headers)
+    if not any(k.lower() == "accept-encoding" for k in req_headers):
+        req_headers["Accept-Encoding"] = "gzip, deflate"
+    req = urllib.request.Request(url, headers=req_headers, method=method)
     try:
         with opener.open(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             content_type = hdrs.get("content-type", "").split(";")[0].strip()
             if method.upper() == "HEAD" or is_binary_content_type(content_type):
                 raw_bytes = b""
+                truncated = False
             else:
-                raw_bytes = resp.read(MAX_BODY_BYTES)
+                wire_bytes = resp.read(MAX_BODY_BYTES + 1)
+                raw_bytes = _decode_urllib_body(wire_bytes, hdrs.get("content-encoding", ""), MAX_BODY_BYTES + 1)
+                truncated = len(raw_bytes) > MAX_BODY_BYTES
+                if truncated:
+                    raw_bytes = raw_bytes[:MAX_BODY_BYTES]
             text = raw_bytes.decode("utf-8", errors="replace")
             cl_hdr = hdrs.get("content-length", "")
             content_length = int(cl_hdr) if cl_hdr.isdigit() else len(raw_bytes)
-            return {
+            result = {
                 "url": url,
                 "final_url": resp.geturl(),
                 "status": int(resp.status),
@@ -263,17 +431,20 @@ def _fetch_once(
                 "location": hdrs.get("location", ""),
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
             }
+            _write_probe_cache(url, method, headers, follow_redirects, result, raw_bytes=raw_bytes, truncated=truncated)
+            return result
     except urllib.error.HTTPError as e:
         hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
         content_type = hdrs.get("content-type", "").split(";")[0].strip()
         if method.upper() == "HEAD" or is_binary_content_type(content_type) or not e.fp:
             raw_bytes = b""
         else:
-            raw_bytes = e.read(MAX_BODY_BYTES)
+            wire_bytes = e.read(MAX_BODY_BYTES + 1)
+            raw_bytes = _decode_urllib_body(wire_bytes, hdrs.get("content-encoding", ""), MAX_BODY_BYTES)
         text = raw_bytes.decode("utf-8", errors="replace")
         cl_hdr = hdrs.get("content-length", "")
         content_length = int(cl_hdr) if cl_hdr.isdigit() else len(raw_bytes)
-        return {
+        result = {
             "url": url,
             "final_url": e.geturl() or url,
             "status": int(e.code),
@@ -284,6 +455,8 @@ def _fetch_once(
             "location": hdrs.get("location", ""),
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
+        _write_probe_cache(url, method, headers, follow_redirects, result)
+        return result
 
 
 def probe_target(
